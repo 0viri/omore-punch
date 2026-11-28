@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // OMORE PUNCH - STEREO DRUM BUS PARALLEL COMPRESSOR & CLIPPER
 // Monolithic Architecture (src/lib.rs) - 100% Pure ASCII

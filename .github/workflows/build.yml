@@ -141,6 +141,8 @@ jobs:
 
       - name: Zip the bundles and compute SHA256SUMS
         run: |
+          cp LICENSE artifacts/Omore-Punch-windows-x86_64/LICENSE
+          cp LICENSE artifacts/Omore-Punch-linux-x86_64/LICENSE
           (cd artifacts/Omore-Punch-windows-x86_64 && zip -qr "${GITHUB_WORKSPACE}/OmorePunch-${VERSION}-windows-x64.zip" .)
           (cd artifacts/Omore-Punch-linux-x86_64 && zip -qr "${GITHUB_WORKSPACE}/OmorePunch-${VERSION}-linux-x64.zip" .)
           sha256sum OmorePunch-*.zip > SHA256SUMS.txt

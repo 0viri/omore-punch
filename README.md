@@ -24,3 +24,10 @@ cargo test --release
 
 # 2. Générer les bundles .vst3 et .clap
 cargo run --package xtask --release -- bundle omore-punch --release
+```
+
+## Licence
+
+Omore Punch est distribué sous licence **GNU General Public License v3.0 ou ultérieure (`GPL-3.0-or-later`)**. Voir le fichier [LICENSE](./LICENSE) pour le texte complet.
+
+La licence s'applique au code source et aux binaires du plugin : toute musique ou piste audio traitée avec Omore Punch reste entièrement la propriété de son auteur.
