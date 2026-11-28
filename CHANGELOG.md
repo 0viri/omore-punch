@@ -3,7 +3,11 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-11-28
 ### Ajouté
+- **Licence officielle `GPL-3.0-or-later` :**
+  - Ajout du fichier `LICENSE` (GNU General Public License v3.0) à la racine du dépôt, en-tête SPDX dans `src/lib.rs`, alignement de `xtask/Cargo.toml`, documentation dans `README.md` et inclusion automatique de `LICENSE` dans les archives `.zip` de release Windows et Linux.
 - **Support complet des presets utilisateur Reaper (`008-reaper-presets`) :**
   - Implémentation de `Plugin::filter_state` (`sanitize_plugin_state`) pour garantir la rétrocompatibilité à 100 % des projets et presets antérieurs (remplissage des paramètres absents par leurs valeurs par défaut, bornage strict des flottants hors limites ou non finis, normalisation des enums et nettoyage des clés obsolètes/`editor-state`).
   - Resynchronisation explicite de Reaper après chaque chargement de preset ou d'état en **CLAP** (`clap_host_params::rescan(CLAP_PARAM_RESCAN_VALUES)`) et en **VST3** (`IComponentHandler::restart_component(RestartFlags::kParamValuesChanged)`), accompagnée de la remise à zéro automatique de `Max GR` et du témoin `CLIP` même lorsque le plugin est inactif.
