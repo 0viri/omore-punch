@@ -84,7 +84,10 @@ jobs:
           fi
           echo "ASCII check passed."
 
-      - name: Run Workspace Unit Tests
+      - name: Run Workspace Unit Tests (Debug / assert_process_allocs)
+        run: cargo test --workspace
+
+      - name: Run Workspace Unit Tests (Release)
         run: cargo test --workspace --release
 
       - name: Bundle VST3 and CLAP plugins

@@ -53,6 +53,15 @@ fn flush_denormal(x: f32) -> f32 {
 }
 
 #[inline(always)]
+fn flush_non_negative_denormal(x: f32) -> f32 {
+    if x > 0.0 {
+        flush_denormal(x)
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
 pub fn sanitize_sample(x: f32) -> f32 {
     flush_denormal(x).clamp(-SAFETY_CLAMP_LIMIT, SAFETY_CLAMP_LIMIT)
 }
@@ -149,15 +158,6 @@ impl Default for BiquadCoeffs {
     }
 }
 
-#[inline(always)]
-fn sanitize_biquad_state(s: f32) -> f32 {
-    if s.is_finite() && s.abs() > 1.0e-20 {
-        s
-    } else {
-        0.0
-    }
-}
-
 /// Stereo Direct Form II Transposed biquad with per-sample NaN/Inf and denormal protection.
 #[derive(Clone, Debug, Default)]
 struct StereoBiquad {
@@ -184,8 +184,8 @@ impl StereoBiquad {
         let y = if raw_y.is_finite() { raw_y } else { 0.0 };
         let next_z1 = coeffs.b1 * clean_x - coeffs.a1 * y + *z2;
         let next_z2 = coeffs.b2 * clean_x - coeffs.a2 * y;
-        *z1 = sanitize_biquad_state(next_z1);
-        *z2 = sanitize_biquad_state(next_z2);
+        *z1 = flush_denormal(next_z1);
+        *z2 = flush_denormal(next_z2);
         y
     }
 
@@ -280,6 +280,10 @@ pub struct StereoPunchDsp {
     cached_eq_low_cut_hz: f32,
     cached_eq_mid_cut_db: f32,
     cached_eq_high_shelf_db: f32,
+    cached_input_db: f32,
+    cached_input_gain: f32,
+    cached_ceiling_db: f32,
+    cached_ceiling_lin: f32,
     gm_rms_coeff: f32,
     gm_presence_coeff: f32,
     gm_slew_coeff: f32,
@@ -319,6 +323,10 @@ impl Default for StereoPunchDsp {
             cached_eq_low_cut_hz: -1.0,
             cached_eq_mid_cut_db: -999.0,
             cached_eq_high_shelf_db: -999.0,
+            cached_input_db: 0.0,
+            cached_input_gain: 1.0,
+            cached_ceiling_db: 0.0,
+            cached_ceiling_lin: 1.0,
             gm_rms_coeff: 0.0,
             gm_presence_coeff: 0.0,
             gm_slew_coeff: 0.0,
@@ -379,6 +387,36 @@ impl StereoPunchDsp {
         let sr = self.sanitize_sample_rate(sample_rate);
         let ramp_samples = (BYPASS_RAMP_MS * 0.001 * sr).max(1.0);
         self.bypass_step = 1.0 / ramp_samples;
+    }
+
+    #[inline(always)]
+    fn resolve_input_gain(&mut self, input_db: f32) -> f32 {
+        let db = if input_db.is_finite() { input_db } else { 0.0 };
+        if db != self.cached_input_db || !self.cached_input_gain.is_finite() {
+            self.cached_input_db = db;
+            let gain = db_to_lin(db);
+            self.cached_input_gain = if gain.is_finite() { gain } else { 1.0 };
+        }
+        self.cached_input_gain
+    }
+
+    #[inline(always)]
+    fn resolve_ceiling_lin(&mut self, ceiling_db: f32) -> f32 {
+        let db = if ceiling_db.is_finite() {
+            ceiling_db
+        } else {
+            0.0
+        };
+        if db != self.cached_ceiling_db || !self.cached_ceiling_lin.is_finite() {
+            self.cached_ceiling_db = db;
+            let ceiling = db_to_lin(db);
+            self.cached_ceiling_lin = if ceiling.is_finite() {
+                ceiling.max(1.0e-4)
+            } else {
+                1.0
+            };
+        }
+        self.cached_ceiling_lin
     }
 
     #[inline(always)]
@@ -755,7 +793,7 @@ impl StereoPunchDsp {
         );
 
         // 1. Input Trim (Drive)
-        let input_gain = db_to_lin(cfg.input_db);
+        let input_gain = self.resolve_input_gain(cfg.input_db);
         let driven_l = dry_l * input_gain;
         let driven_r = dry_r * input_gain;
 
@@ -800,9 +838,7 @@ impl StereoPunchDsp {
         };
         self.auto_slow_gr_db =
             slow_coeff * self.auto_slow_gr_db + (1.0 - slow_coeff) * target_gr_db;
-        if !self.auto_slow_gr_db.is_finite() || self.auto_slow_gr_db < 1.0e-20 {
-            self.auto_slow_gr_db = 0.0;
-        }
+        self.auto_slow_gr_db = flush_non_negative_denormal(self.auto_slow_gr_db);
 
         if target_gr_db > self.env_gr_db {
             self.env_gr_db =
@@ -816,9 +852,7 @@ impl StereoPunchDsp {
             self.env_gr_db = fast_next.max(self.auto_slow_gr_db);
         }
 
-        if !self.env_gr_db.is_finite() || self.env_gr_db < 1.0e-20 {
-            self.env_gr_db = 0.0;
-        }
+        self.env_gr_db = flush_non_negative_denormal(self.env_gr_db);
         self.auto_slow_gr_db = self.auto_slow_gr_db.min(self.env_gr_db);
 
         // 5. Gain Compensation (Omore Auto-Makeup + Manual Makeup)
@@ -839,7 +873,7 @@ impl StereoPunchDsp {
         let (eq_l, eq_r) = self.eq_high_shelf.process_sample(eq_l, eq_r);
 
         // 6. Final Clipper Stage (Soft Knee Saturation + Hard Ceiling)
-        let ceiling_lin = db_to_lin(cfg.ceiling_db).max(1.0e-4);
+        let ceiling_lin = self.resolve_ceiling_lin(cfg.ceiling_db);
         let (wet_l, wet_r, clipped) = match cfg.clipper_mode {
             ClipperMode::SoftClip => {
                 let (cl_l, over_l) = Self::soft_clip_channel(eq_l, ceiling_lin);
@@ -881,11 +915,7 @@ impl StereoPunchDsp {
             // Fast presence detector freezes (Hold) RMS & trim below -60 dBFS
             let next_presence = self.gm_presence_coeff * self.gm_presence_ms
                 + (1.0 - self.gm_presence_coeff) * in_sq;
-            self.gm_presence_ms = if next_presence.is_finite() && next_presence > 1.0e-20 {
-                next_presence
-            } else {
-                0.0
-            };
+            self.gm_presence_ms = flush_non_negative_denormal(next_presence);
 
             if self.gm_presence_ms >= GAIN_MATCH_NOISE_FLOOR_POWER {
                 let next_in_ms =
@@ -893,16 +923,8 @@ impl StereoPunchDsp {
                 let next_post_ms =
                     self.gm_rms_coeff * self.gm_post_ms + (1.0 - self.gm_rms_coeff) * post_sq;
 
-                self.gm_in_ms = if next_in_ms.is_finite() && next_in_ms > 1.0e-20 {
-                    next_in_ms
-                } else {
-                    0.0
-                };
-                self.gm_post_ms = if next_post_ms.is_finite() && next_post_ms > 1.0e-20 {
-                    next_post_ms
-                } else {
-                    0.0
-                };
+                self.gm_in_ms = flush_non_negative_denormal(next_in_ms);
+                self.gm_post_ms = flush_non_negative_denormal(next_post_ms);
 
                 if cfg.gain_match {
                     let ratio_power =
@@ -919,10 +941,9 @@ impl StereoPunchDsp {
                 if !self.gm_gain_db.is_finite() || self.gm_gain_db.abs() < 1.0e-5 {
                     self.gm_gain_db = 0.0;
                 }
-            } else if !self.gm_gain_db.is_finite() || self.gm_gain_db.abs() < 1.0e-20 {
-                self.gm_gain_db = 0.0;
             } else {
-                self.gm_gain_db = self.gm_gain_db.clamp(GAIN_MATCH_MIN_DB, GAIN_MATCH_MAX_DB);
+                self.gm_gain_db = flush_denormal(self.gm_gain_db)
+                    .clamp(GAIN_MATCH_MIN_DB, GAIN_MATCH_MAX_DB);
             }
         }
 
@@ -1370,6 +1391,12 @@ const ENUM_PARAM_SPECS: &[EnumParamSpec] = &[
 /// Normalizes a deserialized `PluginState` before `nih_plug` applies it so partial,
 /// legacy, or malformed Reaper presets fill missing defaults, clamp floats, validate
 /// enums, and drop unknown keys without retaining stale parameters.
+///
+/// Real-time safety boundary: this function performs heap allocations (`BTreeMap`, `String`)
+/// and replaces `state.params`. Host preset/project loads run it safely on the main thread,
+/// but the `egui` editor MUST NEVER call `GuiContext::set_state` during active playback
+/// because `nih_plug` dispatches UI-initiated state restoration on the audio thread at the
+/// end of `process()` wrapped in `permit_alloc` (hiding allocations even in debug builds).
 pub fn sanitize_plugin_state(state: &mut PluginState) {
     use nih_plug::wrapper::state::ParamValue;
     use std::collections::BTreeMap;
@@ -1566,6 +1593,9 @@ impl Plugin for OmorePunch {
         self.telemetry.clear_lifecycle_telemetry();
     }
 
+    // Real-time boundary: sanitize_plugin_state allocates (BTreeMap/String) and must only run
+    // on main-thread host state loads; never trigger it from UI via GuiContext::set_state
+    // during active playback.
     fn filter_state(state: &mut PluginState) {
         sanitize_plugin_state(state);
     }
@@ -9232,5 +9262,698 @@ mod tests {
             assert_eq!(load_f32_relaxed(&vst_tel.out_peak_l).to_bits(), 0.0_f32.to_bits());
             assert_eq!(load_f32_relaxed(&vst_tel.gain_match_db).to_bits(), 0.0_f32.to_bits());
         }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestClapEventHeader {
+        size: u32,
+        time: u32,
+        space_id: u16,
+        type_: u16,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestClapEventParamValue {
+        header: TestClapEventHeader,
+        param_id: u32,
+        cookie: *mut std::ffi::c_void,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        value: f64,
+    }
+
+    struct TestClapParamEventSlice {
+        ptr: *const TestClapEventParamValue,
+        len: usize,
+    }
+
+    unsafe extern "C" fn test_clap_param_events_size(list: *const TestClapInputEvents) -> u32 {
+        if list.is_null() || (*list).ctx.is_null() {
+            return 0;
+        }
+        let slice = &*((*list).ctx as *const TestClapParamEventSlice);
+        slice.len as u32
+    }
+
+    unsafe extern "C" fn test_clap_param_events_get(
+        list: *const TestClapInputEvents,
+        index: u32,
+    ) -> *const std::ffi::c_void {
+        if list.is_null() || (*list).ctx.is_null() {
+            return std::ptr::null();
+        }
+        let slice = &*((*list).ctx as *const TestClapParamEventSlice);
+        if (index as usize) >= slice.len {
+            return std::ptr::null();
+        }
+        slice.ptr.add(index as usize) as *const std::ffi::c_void
+    }
+
+    fn make_clap_param_event(time: u32, param_id: u32, value: f64) -> TestClapEventParamValue {
+        const CLAP_CORE_EVENT_SPACE_ID: u16 = 0;
+        const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+        TestClapEventParamValue {
+            header: TestClapEventHeader {
+                size: std::mem::size_of::<TestClapEventParamValue>() as u32,
+                time,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_: CLAP_EVENT_PARAM_VALUE,
+                flags: 0,
+            },
+            param_id,
+            cookie: std::ptr::null_mut(),
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value,
+        }
+    }
+
+    fn process_clap_stereo_block_with_events(
+        plugin: *const nih_plug::wrapper::clap::clap_plugin,
+        sample_rate: f64,
+        steady_time: i64,
+        left: &[f32],
+        right: &[f32],
+        events: &[TestClapEventParamValue],
+    ) -> (Vec<f32>, Vec<f32>) {
+        assert_eq!(left.len(), right.len());
+        let frames = left.len();
+        let mut in_l = left.to_vec();
+        let mut in_r = right.to_vec();
+        let mut out_l = vec![0.0_f32; frames];
+        let mut out_r = vec![0.0_f32; frames];
+
+        let mut in_ptrs = [in_l.as_mut_ptr(), in_r.as_mut_ptr()];
+        let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+
+        let in_buf = TestClapAudioBuffer {
+            data32: in_ptrs.as_mut_ptr(),
+            data64: std::ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+        let mut out_buf = TestClapAudioBuffer {
+            data32: out_ptrs.as_mut_ptr(),
+            data64: std::ptr::null_mut(),
+            channel_count: 2,
+            latency: 0,
+            constant_mask: 0,
+        };
+
+        let event_slice = TestClapParamEventSlice {
+            ptr: events.as_ptr(),
+            len: events.len(),
+        };
+        let in_events = TestClapInputEvents {
+            ctx: &event_slice as *const TestClapParamEventSlice as *mut std::ffi::c_void,
+            size: Some(test_clap_param_events_size),
+            get: Some(test_clap_param_events_get),
+        };
+        let out_events = TestClapOutputEvents {
+            ctx: std::ptr::null_mut(),
+            try_push: Some(test_clap_out_events_push),
+        };
+
+        let proc_data = TestClapProcess {
+            steady_time,
+            frames_count: frames as u32,
+            transport: std::ptr::null(),
+            audio_inputs: &in_buf,
+            audio_outputs: &mut out_buf,
+            audio_inputs_count: 1,
+            audio_outputs_count: 1,
+            in_events: &in_events,
+            out_events: &out_events,
+        };
+
+        unsafe {
+            let process_fn = (*plugin).process.expect("CLAP process callback missing");
+            let status = process_fn(
+                plugin,
+                &proc_data as *const TestClapProcess as *const _,
+            );
+            assert!(
+                status >= 1,
+                "Expected valid CLAP process status at {} Hz, got {}",
+                sample_rate,
+                status
+            );
+        }
+
+        (out_l, out_r)
+    }
+
+    #[test]
+    fn test_clap_sample_accurate_automation_rt_safe() {
+        use nih_plug::wrapper::clap::{
+            clap_host, clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION,
+        };
+        use std::collections::HashMap;
+        use std::ffi::CStr;
+
+        // Exercises SAMPLE_ACCURATE_AUTOMATION splitting, parameter smoothers,
+        // and coefficient recalculation inside CLAP process() under nih-plug's
+        // assert_process_allocs guard (active in debug builds).
+        unsafe {
+            let init_fn = super::clap::clap_entry.init.expect("clap_entry.init missing");
+            assert!(init_fn(std::ptr::null()));
+
+            let get_factory = super::clap::clap_entry
+                .get_factory
+                .expect("clap_entry.get_factory missing");
+            let factory = get_factory(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
+            assert!(!factory.is_null());
+
+            let host = clap_host {
+                clap_version: CLAP_VERSION,
+                host_data: std::ptr::null_mut(),
+                name: b"Omore Automation Test Host\0".as_ptr() as *const std::ffi::c_char,
+                vendor: b"Omore\0".as_ptr() as *const std::ffi::c_char,
+                url: b"https://example.invalid\0".as_ptr() as *const std::ffi::c_char,
+                version: b"1.0.0\0".as_ptr() as *const std::ffi::c_char,
+                get_extension: Some(test_clap_host_get_extension),
+                request_restart: Some(test_clap_host_noop),
+                request_process: Some(test_clap_host_noop),
+                request_callback: Some(test_clap_host_noop),
+            };
+
+            let desc = ((*factory).get_plugin_descriptor.unwrap())(factory, 0);
+            assert!(!desc.is_null());
+
+            let plugin = ((*factory).create_plugin.unwrap())(factory, &host, (*desc).id);
+            assert!(!plugin.is_null());
+            assert!(((*plugin).init.unwrap())(plugin));
+
+            let params_ext = ((*plugin).get_extension.unwrap())(
+                plugin,
+                b"clap.params\0".as_ptr() as *const std::ffi::c_char,
+            ) as *const TestClapPluginParams;
+            assert!(!params_ext.is_null());
+
+            let gr_ext = ((*plugin).get_extension.unwrap())(
+                plugin,
+                b"clap.gain-adjustment-metering/0\0".as_ptr() as *const std::ffi::c_char,
+            ) as *const super::clap::ClapPluginGainAdjustmentMetering;
+            assert!(!gr_ext.is_null());
+            let gr_get = (*gr_ext).get.expect("gain-adjustment-metering.get missing");
+
+            let count = ((*params_ext).count.unwrap())(plugin);
+            let get_info = (*params_ext).get_info.unwrap();
+            let get_value = (*params_ext).get_value.unwrap();
+
+            let mut params_by_name: HashMap<String, (u32, f64, f64)> = HashMap::new();
+            for idx in 0..count {
+                let mut info: TestClapParamInfo = std::mem::zeroed();
+                assert!(get_info(plugin, idx, &mut info));
+                let name = CStr::from_ptr(info.name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                params_by_name.insert(name, (info.id, info.min_value, info.max_value));
+            }
+
+            let param_id = |name: &str| -> u32 {
+                params_by_name
+                    .get(name)
+                    .unwrap_or_else(|| panic!("Missing CLAP parameter: {}", name))
+                    .0
+            };
+
+            let id_input = param_id("Input Trim");
+            let id_threshold = param_id("Threshold");
+            let id_ratio = param_id("Ratio");
+            let id_attack = param_id("Attack");
+            let id_release = param_id("Release");
+            let id_release_mode = param_id("Release Mode");
+            let id_sc_hpf = param_id("SC HPF");
+            let id_auto_makeup = param_id("Auto Makeup");
+            let id_makeup = param_id("Makeup Gain");
+            let id_eq_low = param_id("EQ Low Cut");
+            let id_eq_mid = param_id("EQ 500Hz Cut");
+            let id_eq_high = param_id("EQ High Shelf");
+            let id_clip_mode = param_id("Clipper Mode");
+            let id_ceiling = param_id("Clip Ceiling");
+            let id_mix = param_id("Mix Dry/Wet");
+            let id_gain_match = param_id("Gain Match");
+            let id_bypass = param_id("Bypass");
+
+            let sr = 48000.0_f64;
+            let frames = 512_usize;
+            assert!(((*plugin).activate.unwrap())(plugin, sr, 1, frames as u32));
+            assert!(((*plugin).start_processing.unwrap())(plugin));
+
+            // Synthetic stereo drum-like test signal (low kick + mid snare + high cymbal content)
+            let make_block_signal = |block_idx: usize| -> (Vec<f32>, Vec<f32>) {
+                let mut l = Vec::with_capacity(frames);
+                let mut r = Vec::with_capacity(frames);
+                for i in 0..frames {
+                    let n = (block_idx * frames + i) as f32;
+                    let t = n / (sr as f32);
+                    let sig_l = 0.45 * (2.0 * std::f32::consts::PI * 65.0 * t).sin()
+                        + 0.30 * (2.0 * std::f32::consts::PI * 500.0 * t).sin()
+                        + 0.15 * (2.0 * std::f32::consts::PI * 9500.0 * t).sin();
+                    let sig_r = 0.40 * (2.0 * std::f32::consts::PI * 65.0 * t + 0.3).sin()
+                        + 0.25 * (2.0 * std::f32::consts::PI * 500.0 * t + 0.7).sin()
+                        + 0.18 * (2.0 * std::f32::consts::PI * 10500.0 * t).sin();
+                    l.push(sig_l);
+                    r.push(sig_r);
+                }
+                (l, r)
+            };
+
+            let check_output = |label: &str, out_l: &[f32], out_r: &[f32]| {
+                for (&sl, &sr_sample) in out_l.iter().zip(out_r.iter()) {
+                    assert!(
+                        sl.is_finite() && sl.abs() <= SAFETY_CLAMP_LIMIT,
+                        "{}: invalid L sample {}",
+                        label,
+                        sl
+                    );
+                    assert!(
+                        sr_sample.is_finite() && sr_sample.abs() <= SAFETY_CLAMP_LIMIT,
+                        "{}: invalid R sample {}",
+                        label,
+                        sr_sample
+                    );
+                    // Note: nih-plug enables hardware FTZ (ScopedFtz) inside process();
+                    // these checks are basic output sanity guards, while software denormal
+                    // flushing is directly tested without ScopedFtz in
+                    // test_uniform_denormal_flush_across_all_dsp_states.
+                    assert!(
+                        sl == 0.0 || sl.is_normal(),
+                        "{}: subnormal L sample {}",
+                        label,
+                        sl
+                    );
+                    assert!(
+                        sr_sample == 0.0 || sr_sample.is_normal(),
+                        "{}: subnormal R sample {}",
+                        label,
+                        sr_sample
+                    );
+                }
+            };
+
+            // Block 0: verify sample-accurate block splitting timing at offset 256.
+            // With neutral defaults (0 dB threshold/input, bypassed EQ, linear soft-clip region),
+            // a constant 0.1 signal must stay untouched across [0..256) and ramp to +6 dB after
+            // offset 256; if events were applied at sample 0, the first half would fail.
+            // Note: nih-plug's CLAP handle_in_events_until() always consumes event[0] before
+            // checking the split predicate on event[1..], so we anchor sample 0 at 0.0 dB (0.5)
+            // before scheduling +6.0 dB (0.75) at offset 256.
+            let const_in = vec![0.1_f32; frames];
+            let split_events = [
+                make_clap_param_event(0, id_input, 0.5),   // 0.0 dB at sample 0
+                make_clap_param_event(256, id_input, 0.75), // +6.0 dB at midpoint
+            ];
+            let (out_l, out_r) = process_clap_stereo_block_with_events(
+                plugin,
+                sr,
+                0,
+                &const_in,
+                &const_in,
+                &split_events,
+            );
+            check_output("block_0_sample_accurate_split", &out_l, &out_r);
+            for i in 0..256 {
+                assert!(
+                    (out_l[i] - 0.1).abs() < 1.0e-6 && (out_r[i] - 0.1).abs() < 1.0e-6,
+                    "Sample-accurate timing violated before offset 256 at sample {}: L={}, R={}",
+                    i,
+                    out_l[i],
+                    out_r[i]
+                );
+            }
+            assert!(
+                out_l[270] > 0.102 && out_r[270] > 0.102,
+                "Expected input gain ramp to start after offset 256, got L={}, R={} at 270",
+                out_l[270],
+                out_r[270]
+            );
+            let expected_boosted = 0.1_f32 * db_to_lin(6.0);
+            assert!(
+                (out_l[frames - 1] - expected_boosted).abs() < 1.0e-4
+                    && (out_r[frames - 1] - expected_boosted).abs() < 1.0e-4,
+                "Expected +6 dB ramp settled by block end ({}), got L={}, R={}",
+                expected_boosted,
+                out_l[frames - 1],
+                out_r[frames - 1]
+            );
+
+            // Block 1: dense sample-accurate automation across compressor, SC HPF, EQ, clipper,
+            // parallel mix, and Gain Match (events strictly sorted by sample offset)
+            let block1_events = [
+                make_clap_param_event(0, id_input, 0.75),
+                make_clap_param_event(0, id_threshold, 0.35),
+                make_clap_param_event(17, id_ratio, 0.70),
+                make_clap_param_event(33, id_attack, 0.15),
+                make_clap_param_event(64, id_release, 0.25),
+                make_clap_param_event(96, id_release_mode, 2.0), // Auto Punch
+                make_clap_param_event(128, id_sc_hpf, 0.65),
+                make_clap_param_event(160, id_eq_low, 0.75),
+                make_clap_param_event(193, id_eq_mid, 0.30),
+                make_clap_param_event(224, id_eq_high, 0.80),
+                make_clap_param_event(256, id_ceiling, 0.40),
+                make_clap_param_event(300, id_mix, 0.75),
+                make_clap_param_event(350, id_gain_match, 1.0),
+                make_clap_param_event(410, id_makeup, 0.55),
+                make_clap_param_event(499, id_auto_makeup, 0.0),
+            ];
+            let (in_l, in_r) = make_block_signal(1);
+            let (out_l, out_r) = process_clap_stereo_block_with_events(
+                plugin,
+                sr,
+                frames as i64,
+                &in_l,
+                &in_r,
+                &block1_events,
+            );
+            check_output("block_1_automation", &out_l, &out_r);
+
+            // Block 2: continue sweeping coefficients and cycling enum modes mid-block
+            let block2_events = [
+                make_clap_param_event(11, id_attack, 0.60),
+                make_clap_param_event(45, id_release_mode, 3.0), // Auto Glue
+                make_clap_param_event(88, id_sc_hpf, 0.25),
+                make_clap_param_event(132, id_eq_low, 0.35),
+                make_clap_param_event(180, id_eq_mid, 0.65),
+                make_clap_param_event(240, id_eq_high, 0.20),
+                make_clap_param_event(290, id_clip_mode, 1.0), // HardClip
+                make_clap_param_event(360, id_ceiling, 0.25),
+                make_clap_param_event(420, id_release_mode, 0.0), // Manual
+                make_clap_param_event(470, id_release, 0.80),
+            ];
+            let (in_l, in_r) = make_block_signal(2);
+            let (out_l, out_r) = process_clap_stereo_block_with_events(
+                plugin,
+                sr,
+                (2 * frames) as i64,
+                &in_l,
+                &in_r,
+                &block2_events,
+            );
+            check_output("block_2_sweeps", &out_l, &out_r);
+
+            // Compression must have engaged under the automated threshold and input drive
+            let gr_after_compression = gr_get(plugin);
+            assert!(
+                gr_after_compression < -0.5,
+                "Expected audible GR after automated threshold/drive, got {} dB",
+                gr_after_compression
+            );
+
+            // Block 3: toggle bypass ON mid-block, cycle clipper to Bypass, then toggle bypass OFF
+            let block3_events = [
+                make_clap_param_event(50, id_bypass, 1.0),
+                make_clap_param_event(200, id_clip_mode, 2.0), // ClipperMode::Bypass
+                make_clap_param_event(320, id_gain_match, 0.0),
+                make_clap_param_event(400, id_bypass, 0.0),
+                make_clap_param_event(450, id_clip_mode, 0.0), // SoftClip
+            ];
+            let (in_l, in_r) = make_block_signal(3);
+            let (out_l, out_r) = process_clap_stereo_block_with_events(
+                plugin,
+                sr,
+                (3 * frames) as i64,
+                &in_l,
+                &in_r,
+                &block3_events,
+            );
+            check_output("block_3_bypass_and_modes", &out_l, &out_r);
+
+            // Verify automated parameter values took effect in the CLAP parameter state
+            let mut val = -1.0_f64;
+            assert!(get_value(plugin, id_threshold, &mut val));
+            assert!(
+                (val - 0.35).abs() < 1.0e-6,
+                "Expected automated threshold=0.35, got {}",
+                val
+            );
+            assert!(get_value(plugin, id_eq_low, &mut val));
+            assert!(
+                (val - 0.35).abs() < 1.0e-6,
+                "Expected automated eq_low=0.35, got {}",
+                val
+            );
+            assert!(get_value(plugin, id_ceiling, &mut val));
+            assert!(
+                (val - 0.25).abs() < 1.0e-6,
+                "Expected automated ceiling=0.25, got {}",
+                val
+            );
+            assert!(get_value(plugin, id_bypass, &mut val));
+            assert!(
+                val.abs() < 1.0e-6,
+                "Expected final bypass=0.0, got {}",
+                val
+            );
+
+            ((*plugin).stop_processing.unwrap())(plugin);
+            ((*plugin).deactivate.unwrap())(plugin);
+            ((*plugin).destroy.unwrap())(plugin);
+        }
+    }
+
+    #[test]
+    fn test_cached_input_and_ceiling_gains_tracking_and_safety() {
+        let mut dsp = StereoPunchDsp::new(48000.0);
+
+        // 1. Verify cached input_gain matches direct db_to_lin across stationary & changing dB
+        let mut cfg = DspConfig {
+            input_db: 0.0,
+            threshold_db: 0.0,
+            ratio: 1.0,
+            attack_ms: 3.0,
+            release_ms: 80.0,
+            release_mode: ReleaseMode::Manual,
+            sc_hpf_hz: 20.0,
+            auto_makeup: false,
+            makeup_db: 0.0,
+            eq_low_cut_hz: 20.0,
+            eq_mid_cut_db: 0.0,
+            eq_high_shelf_db: 0.0,
+            clipper_mode: ClipperMode::Bypass,
+            ceiling_db: 0.0,
+            mix_pct: 100.0,
+            gain_match: false,
+            bypass: false,
+        };
+
+        for &db in &[-12.0_f32, -6.0, -0.0, 0.0, 3.5, 6.0, 12.0, -3.25] {
+            cfg.input_db = db;
+            let expected_l = 0.1_f32 * db_to_lin(db);
+            let expected_r = -0.15_f32 * db_to_lin(db);
+            // Run multiple stationary samples to exercise both cache miss and cache hits
+            for sample_idx in 0..8 {
+                let res = dsp.process_sample(0.1, -0.15, &cfg);
+                assert!(
+                    (res.out_l - expected_l).abs() < 1.0e-6
+                        && (res.out_r - expected_r).abs() < 1.0e-6,
+                    "input_db={} sample {}: got ({}, {}), expected ({}, {})",
+                    db,
+                    sample_idx,
+                    res.out_l,
+                    res.out_r,
+                    expected_l,
+                    expected_r
+                );
+            }
+        }
+
+        // 2. Verify cached ceiling_lin tracks dynamic changes and enforces 1.0e-4 minimum floor
+        cfg.input_db = 0.0;
+        cfg.clipper_mode = ClipperMode::HardClip;
+        for &ceil_db in &[0.0_f32, -1.0, -3.0, -6.0, -100.0, -2.5] {
+            cfg.ceiling_db = ceil_db;
+            let expected_ceil = db_to_lin(ceil_db).max(1.0e-4);
+            for sample_idx in 0..8 {
+                let res = dsp.process_sample(1.5, -1.5, &cfg);
+                assert!(
+                    (res.out_l - expected_ceil).abs() < 1.0e-6
+                        && (res.out_r + expected_ceil).abs() < 1.0e-6
+                        && res.clipped,
+                    "ceiling_db={} sample {}: got ({}, {}), expected +/-{}",
+                    ceil_db,
+                    sample_idx,
+                    res.out_l,
+                    res.out_r,
+                    expected_ceil
+                );
+            }
+        }
+
+        // 3. Verify consistency across reset() and set_sample_rate() changes
+        dsp.reset();
+        dsp.set_sample_rate(96000.0);
+        cfg.clipper_mode = ClipperMode::Bypass;
+        cfg.input_db = 6.0;
+        let after_sr = dsp.process_sample(0.2, -0.2, &cfg);
+        assert!((after_sr.out_l - 0.2 * db_to_lin(6.0)).abs() < 1.0e-6);
+
+        dsp.set_sample_rate(44100.0);
+        cfg.input_db = 0.0;
+        cfg.clipper_mode = ClipperMode::HardClip;
+        cfg.ceiling_db = -3.0;
+        let after_sr2 = dsp.process_sample(1.0, -1.0, &cfg);
+        assert!((after_sr2.out_l - db_to_lin(-3.0)).abs() < 1.0e-6);
+
+        // 4. Verify non-finite input_db / ceiling_db fall back cleanly and recover immediately
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            cfg.clipper_mode = ClipperMode::Bypass;
+            cfg.input_db = bad;
+            let res_in = dsp.process_sample(0.25, -0.25, &cfg);
+            assert!(res_in.out_l.is_finite() && (res_in.out_l - 0.25).abs() < 1.0e-6);
+            assert!(res_in.out_r.is_finite() && (res_in.out_r + 0.25).abs() < 1.0e-6);
+
+            cfg.input_db = 0.0;
+            cfg.clipper_mode = ClipperMode::HardClip;
+            cfg.ceiling_db = bad;
+            let res_ceil = dsp.process_sample(1.5, -1.5, &cfg);
+            assert!(res_ceil.out_l.is_finite() && (res_ceil.out_l - 1.0).abs() < 1.0e-6);
+            assert!(res_ceil.out_r.is_finite() && (res_ceil.out_r + 1.0).abs() < 1.0e-6);
+        }
+
+        // Recovery to valid finite targets after non-finite stress
+        cfg.clipper_mode = ClipperMode::Bypass;
+        cfg.input_db = -6.0;
+        let rec_in = dsp.process_sample(0.4, -0.4, &cfg);
+        assert!((rec_in.out_l - 0.4 * db_to_lin(-6.0)).abs() < 1.0e-6);
+
+        cfg.input_db = 0.0;
+        cfg.clipper_mode = ClipperMode::HardClip;
+        cfg.ceiling_db = -6.0;
+        let rec_ceil = dsp.process_sample(1.0, -1.0, &cfg);
+        assert!((rec_ceil.out_l - db_to_lin(-6.0)).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn test_uniform_denormal_flush_across_all_dsp_states() {
+        let subnormal = f32::MIN_POSITIVE * 0.25;
+        assert!(subnormal > 0.0 && !subnormal.is_normal());
+
+        // 1. Direct helper contract: flush_denormal (signed) vs flush_non_negative_denormal
+        for val in [
+            0.0_f32,
+            -0.0,
+            subnormal,
+            -subnormal,
+            DENORMAL_FLUSH_THRESHOLD,
+            -DENORMAL_FLUSH_THRESHOLD,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(flush_denormal(val).to_bits(), 0.0_f32.to_bits());
+            assert_eq!(flush_non_negative_denormal(val).to_bits(), 0.0_f32.to_bits());
+        }
+        assert_eq!(flush_denormal(-1.0e-10), -1.0e-10);
+        assert_eq!(flush_denormal(1.0e-10), 1.0e-10);
+        assert_eq!(
+            flush_non_negative_denormal(-1.0e-10).to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(flush_non_negative_denormal(1.0e-10), 1.0e-10);
+
+        // 2. StereoBiquad states flush uniformly via flush_denormal with zero subnormals
+        let mut shelf_biquad = StereoBiquad::default();
+        shelf_biquad.coeffs = StereoPunchDsp::calc_high_shelf_coeffs(48000.0, 6.0);
+        let _ = shelf_biquad.process_sample(0.8, -0.7);
+        for _ in 0..4096 {
+            let (l, r) = shelf_biquad.process_sample(0.0, 0.0);
+            assert!(l == 0.0 || l.is_normal());
+            assert!(r == 0.0 || r.is_normal());
+        }
+        assert_eq!(shelf_biquad.z1_l.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(shelf_biquad.z2_l.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(shelf_biquad.z1_r.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(shelf_biquad.z2_r.to_bits(), 0.0_f32.to_bits());
+
+        // Seeded subnormal / threshold / non-finite states on low-cut biquad flush immediately
+        let mut hpf_biquad = StereoBiquad::default();
+        hpf_biquad.coeffs = StereoPunchDsp::calc_low_cut_coeffs(48000.0, 120.0);
+        hpf_biquad.z1_l = subnormal;
+        hpf_biquad.z2_l = -DENORMAL_FLUSH_THRESHOLD * 0.5;
+        hpf_biquad.z1_r = f32::NAN;
+        hpf_biquad.z2_r = f32::INFINITY;
+        let (hl, hr) = hpf_biquad.process_sample(0.0, 0.0);
+        assert!(hl.is_finite() && hr.is_finite());
+        assert_eq!(hpf_biquad.z1_l.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(hpf_biquad.z2_l.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(hpf_biquad.z1_r.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(hpf_biquad.z2_r.to_bits(), 0.0_f32.to_bits());
+
+        // 3. StereoPunchDsp internal states enforce non-negative & uniform denormal flushing
+        let mut dsp = StereoPunchDsp::new(48000.0);
+        let cfg_active = DspConfig {
+            input_db: 0.0,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            release_mode: ReleaseMode::AutoPunch,
+            sc_hpf_hz: 100.0,
+            auto_makeup: false,
+            makeup_db: 0.0,
+            eq_low_cut_hz: 80.0,
+            eq_mid_cut_db: -3.0,
+            eq_high_shelf_db: 2.0,
+            clipper_mode: ClipperMode::SoftClip,
+            ceiling_db: -1.0,
+            mix_pct: 100.0,
+            gain_match: true,
+            bypass: false,
+        };
+
+        // Seed corrupted/negative/subnormal internal states and verify single-sample cleanup
+        dsp.env_gr_db = -1.0e-6;
+        dsp.auto_slow_gr_db = f32::NAN;
+        dsp.gm_presence_ms = -1.0e-8;
+        dsp.gm_gain_db = -DENORMAL_FLUSH_THRESHOLD;
+
+        let res = dsp.process_sample(0.0, 0.0, &cfg_active);
+        assert!(res.out_l.is_finite() && res.out_r.is_finite());
+        assert_eq!(dsp.env_gr_db.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(dsp.auto_slow_gr_db.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(dsp.gm_presence_ms.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(dsp.gm_gain_db.to_bits(), 0.0_f32.to_bits());
+
+        // Exercise gm_in_ms and gm_post_ms non-negative flushing while presence gate is open
+        dsp.gm_presence_ms = 1.0;
+        dsp.gm_in_ms = -1.0;
+        dsp.gm_post_ms = f32::NAN;
+        let res_rms = dsp.process_sample(0.0, 0.0, &cfg_active);
+        assert!(res_rms.out_l.is_finite() && res_rms.out_r.is_finite());
+        assert_eq!(dsp.gm_in_ms.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(dsp.gm_post_ms.to_bits(), 0.0_f32.to_bits());
+
+        // 4. Preserve functional 1.0e-5 dB snap-to-zero cutoff when Gain Match is OFF
+        let mut cfg_gm_off = cfg_active;
+        cfg_gm_off.gain_match = false;
+
+        // Above 1.0e-5 dB: decays smoothly without snapping prematurely
+        dsp.gm_gain_db = 2.0e-4;
+        let _ = dsp.process_sample(0.0, 0.0, &cfg_gm_off);
+        assert!(
+            dsp.gm_gain_db > 1.0e-5 && dsp.gm_gain_db < 2.0e-4,
+            "Expected smooth OFF decay above 1e-5 dB, got {}",
+            dsp.gm_gain_db
+        );
+
+        // Below 1.0e-5 dB: snaps cleanly to exact 0.0
+        dsp.gm_gain_db = 5.0e-6;
+        let _ = dsp.process_sample(0.0, 0.0, &cfg_gm_off);
+        assert_eq!(
+            dsp.gm_gain_db.to_bits(),
+            0.0_f32.to_bits(),
+            "Expected OFF snap-to-zero below 1e-5 dB, got {}",
+            dsp.gm_gain_db
+        );
     }
 }
