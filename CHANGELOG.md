@@ -3,6 +3,12 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 
 ## [Unreleased]
+### Modifié
+- **Durcissement et nettoyage des proxys FFI CLAP/VST3 :**
+  - Documentation systématique des invariants `// SAFETY:` sur `mod clap` et `mod vst3`, activation de `#![warn(clippy::undocumented_unsafe_blocks)]` sur les deux modules (et de `#![warn(unsafe_op_in_unsafe_fn)]` sur `mod clap` et les implémentations `Factory` VST3), exécution de `cargo clippy --workspace --lib --bins -- -D warnings` en CI (`.github/workflows/build.yml`), et suppression des `unsafe impl Send`/`Sync` superflus sur `Vst3GainReductionProxy`.
+  - Remplacement du repli silencieux `.unwrap_or_default()` sur la remise de télémétrie par thread-local (`LAST_CREATED_TELEMETRY`) par `take_created_telemetry_or_fallback()` (`nih_debug_assert_failure!` non-paniquant en DAW debug / paniquant en tests, et `nih_warn!` en release), avec documentation du contrat `nih-plug` dans `ARCHITECTURE.md` et tests unitaires dédiés.
+  - Nettoyages FFI mineurs : mise à jour du commentaire d'en-tête sur `vst3_com::vtable!`, remplacement des identifiants d'extensions CLAP `b"...\0"` + `CStr::from_bytes_with_nul_unchecked` par des littéraux `c"..."` (proxy et tests), et remplacement de `std::mem::forget(wrapper)` par `let _ = Arc::into_raw(wrapper);` dans `clap_create_plugin()`.
+
 ### Corrigé
 - **Fuite des vtables COM sur le chemin d'erreur de `Factory::create_instance()` VST3 (`vst3-create-instance-leak`) :**
   - Transfert immédiat de `Vst3GainReductionProxy::allocate(...)` vers un pointeur brut via `Box::into_raw` puis appel systématique à `(*proxy_ptr).release()` dans `mod vst3::Factory::create_instance()` (`src/lib.rs`), garantissant la libération complète des 8 vtables `vst3-com`, du proxy et du wrapper interne lorsqu'un hôte demande un `IID` non supporté (sans laisser de `Box` dangling sur la pile).

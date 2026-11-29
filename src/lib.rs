@@ -5,8 +5,8 @@
 // Compatible with Reaper on Linux (Debian) and Windows 11 (VST3 & CLAP)
 // ============================================================================
 
-// Suppress future-incompatibility lint triggered inside nih_plug::nih_export_vst3!
-// by transitive macro vst3_com::vtable! (Rust issue #79813).
+// Suppress future-incompatibility lint triggered by transitive macro
+// vst3_com::vtable! invoked through #[VST3] proxy structs (Rust issue #79813).
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use nih_plug::prelude::*;
@@ -1449,6 +1449,30 @@ fn take_last_created_telemetry() -> Option<Arc<MeterTelemetry>> {
     LAST_CREATED_TELEMETRY.with(|slot| slot.borrow_mut().take())
 }
 
+/// Retrieves the `MeterTelemetry` published synchronously by `OmorePunch::default()`
+/// on the calling thread during `nih-plug` wrapper construction.
+///
+/// If a future `nih-plug` upgrade changes that synchronous instantiation contract,
+/// this reports a non-panicking `nih_debug_assert_failure!` in DAW debug builds
+/// (upgraded to a panicking `debug_assert!` during unit tests) and logs a `nih_warn!`
+/// in release builds instead of silently returning a disconnected telemetry instance.
+fn take_created_telemetry_or_fallback(format_label: &str) -> Arc<MeterTelemetry> {
+    if let Some(telemetry) = take_last_created_telemetry() {
+        return telemetry;
+    }
+
+    #[cfg(not(debug_assertions))]
+    nih_plug::nih_warn!(
+        "Omore Punch ({}) proxy did not observe thread-local telemetry from OmorePunch::default(); host gain-reduction metering will read 0 dB for this instance (check nih-plug instantiation contract)",
+        format_label
+    );
+    nih_plug::nih_debug_assert_failure!(
+        "Omore Punch ({}) proxy missed thread-local telemetry from OmorePunch::default(); host gain-reduction metering will read 0 dB for this instance",
+        format_label
+    );
+    Arc::default()
+}
+
 #[cfg(test)]
 thread_local! {
     static LAST_INSPECTABLE_TELEMETRY: std::cell::RefCell<Option<Arc<MeterTelemetry>>> =
@@ -2874,7 +2898,12 @@ impl Vst3Plugin for OmorePunch {
 }
 
 mod clap {
-    use super::{take_last_created_telemetry, MeterTelemetry, OmorePunch};
+    #![warn(unsafe_op_in_unsafe_fn)]
+    #![warn(clippy::undocumented_unsafe_blocks)]
+
+    use super::{
+        take_created_telemetry_or_fallback, take_last_created_telemetry, MeterTelemetry, OmorePunch,
+    };
     use nih_plug::wrapper::clap::{
         clap_host, clap_plugin, clap_plugin_descriptor, clap_plugin_entry, clap_plugin_factory,
         PluginDescriptor, Wrapper as ClapWrapper, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION,
@@ -2884,9 +2913,9 @@ mod clap {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, OnceLock};
 
-    const CLAP_EXT_GAIN_ADJUSTMENT_METERING: &[u8] = b"clap.gain-adjustment-metering/0\0";
-    const CLAP_EXT_STATE: &[u8] = b"clap.state\0";
-    const CLAP_EXT_PARAMS: &[u8] = b"clap.params\0";
+    const CLAP_EXT_GAIN_ADJUSTMENT_METERING: &CStr = c"clap.gain-adjustment-metering/0";
+    const CLAP_EXT_STATE: &CStr = c"clap.state";
+    const CLAP_EXT_PARAMS: &CStr = c"clap.params";
     const CLAP_PARAM_RESCAN_VALUES: u32 = 1 << 0;
 
     #[repr(C)]
@@ -2947,7 +2976,10 @@ mod clap {
 
     #[cfg(test)]
     pub unsafe fn test_telemetry(plugin: *const clap_plugin) -> Arc<MeterTelemetry> {
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: Caller passes a live pointer returned by `clap_create_plugin`, which
+        // retains full allocation provenance over `#[repr(C)] ClapGainReductionBox`
+        // (with `plugin` at offset 0).
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         boxed.telemetry.clone()
     }
 
@@ -2955,7 +2987,10 @@ mod clap {
         if plugin.is_null() {
             return 0.0;
         }
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is non-null and was allocated by `clap_create_plugin` with
+        // full provenance over `ClapGainReductionBox` (`plugin` at offset 0).
+        // Per CLAP `[audio-thread]` contract, this only performs a lock-free atomic read.
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         boxed.telemetry.host_gain_reduction_db()
     }
 
@@ -2966,13 +3001,19 @@ mod clap {
         if plugin.is_null() || stream.is_null() {
             return false;
         }
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is a live `ClapGainReductionBox` from `clap_create_plugin`.
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         let inner_state = boxed.inner_state.load(Ordering::Acquire);
         if inner_state.is_null() {
             return false;
         }
-        if let Some(save) = (*inner_state).save {
-            save(plugin, stream)
+        // SAFETY: `inner_state` was captured from nih-plug's static `clap.state` extension
+        // in `clap_get_extension` and published with Release/Acquire ordering; `stream` is
+        // a valid host output stream per CLAP `[main-thread]` contract.
+        if let Some(save) = unsafe { (*inner_state).save } {
+            // SAFETY: Delegating directly to nih-plug's state `save` with the original
+            // `plugin` and `stream` pointers.
+            unsafe { save(plugin, stream) }
         } else {
             false
         }
@@ -2985,16 +3026,20 @@ mod clap {
         if plugin.is_null() || stream.is_null() {
             return false;
         }
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is a live `ClapGainReductionBox` from `clap_create_plugin`.
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         let inner_state = boxed.inner_state.load(Ordering::Acquire);
         if inner_state.is_null() {
             return false;
         }
-        let Some(load) = (*inner_state).load else {
+        // SAFETY: `inner_state` is a non-null static `ClapPluginState` from nih-plug.
+        let Some(load) = (unsafe { (*inner_state).load }) else {
             return false;
         };
 
-        let loaded = load(plugin, stream);
+        // SAFETY: Delegating to nih-plug's `[main-thread]` `clap.state::load` callback
+        // with the valid `plugin` and `stream` pointers supplied by the host.
+        let loaded = unsafe { load(plugin, stream) };
         if loaded {
             // Ensure transient metering resets even if the plugin has not been activated yet.
             boxed.telemetry.clear_lifecycle_telemetry();
@@ -3002,14 +3047,17 @@ mod clap {
 
             if !boxed.rescanning_state.swap(true, Ordering::AcqRel) {
                 if !boxed.host.is_null() {
-                    if let Some(get_host_ext) = (*boxed.host).get_extension {
-                        let host_params = get_host_ext(
-                            boxed.host,
-                            CLAP_EXT_PARAMS.as_ptr() as *const c_char,
-                        ) as *const ClapHostParams;
-                        if !host_params.is_null() {
-                            if let Some(rescan) = (*host_params).rescan {
-                                rescan(boxed.host, CLAP_PARAM_RESCAN_VALUES);
+                    // SAFETY: `boxed.host` outlives the plugin instance per CLAP contract,
+                    // and `clap_state_load` runs on `[main-thread]`, where querying
+                    // `clap.params` and calling `rescan` are permitted.
+                    unsafe {
+                        if let Some(get_host_ext) = (*boxed.host).get_extension {
+                            let host_params = get_host_ext(boxed.host, CLAP_EXT_PARAMS.as_ptr())
+                                as *const ClapHostParams;
+                            if !host_params.is_null() {
+                                if let Some(rescan) = (*host_params).rescan {
+                                    rescan(boxed.host, CLAP_PARAM_RESCAN_VALUES);
+                                }
                             }
                         }
                     }
@@ -3027,21 +3075,30 @@ mod clap {
         // Forward the full-provenance `plugin` pointer to `inner_destroy` before
         // reclaiming exclusive ownership with `Box::from_raw`, matching all other
         // proxy callbacks and avoiding an active `Unique` borrow during `inner_destroy`.
-        let inner_destroy = (*(plugin as *const ClapGainReductionBox)).inner_destroy;
-        if let Some(destroy) = inner_destroy {
-            destroy(plugin);
+        // SAFETY: Per CLAP `[main-thread]` lifecycle contract, `destroy` is called once
+        // as the final operation on `plugin`. `plugin` has full allocation provenance
+        // from `Box::into_raw` in `clap_create_plugin`. `inner_destroy` reclaims the
+        // `Arc<ClapWrapper<OmorePunch>>` stored in `plugin.plugin_data`, after which
+        // `Box::from_raw` frees the `ClapGainReductionBox` allocation itself.
+        unsafe {
+            let inner_destroy = (*(plugin as *const ClapGainReductionBox)).inner_destroy;
+            if let Some(destroy) = inner_destroy {
+                destroy(plugin);
+            }
+            drop(Box::from_raw(plugin as *mut ClapGainReductionBox));
         }
-        drop(Box::from_raw(plugin as *mut ClapGainReductionBox));
     }
 
     unsafe extern "C" fn clap_deactivate(plugin: *const clap_plugin) {
         if plugin.is_null() {
             return;
         }
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is a live `ClapGainReductionBox` from `clap_create_plugin`.
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         boxed.telemetry.clear_lifecycle_telemetry();
         if let Some(deactivate) = boxed.inner_deactivate {
-            deactivate(plugin);
+            // SAFETY: Delegating `[main-thread]` `deactivate` to nih-plug with `plugin`.
+            unsafe { deactivate(plugin) };
         }
     }
 
@@ -3049,10 +3106,13 @@ mod clap {
         if plugin.is_null() {
             return;
         }
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is a live `ClapGainReductionBox` from `clap_create_plugin`;
+        // `clear_live_meters()` performs only lock-free atomic stores (`[audio-thread]`).
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         boxed.telemetry.clear_live_meters();
         if let Some(stop_processing) = boxed.inner_stop_processing {
-            stop_processing(plugin);
+            // SAFETY: Delegating `[audio-thread]` `stop_processing` to nih-plug.
+            unsafe { stop_processing(plugin) };
         }
     }
 
@@ -3060,10 +3120,13 @@ mod clap {
         if plugin.is_null() {
             return;
         }
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is a live `ClapGainReductionBox` from `clap_create_plugin`;
+        // `clear_lifecycle_telemetry()` performs only lock-free atomic stores (`[audio-thread]`).
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         boxed.telemetry.clear_lifecycle_telemetry();
         if let Some(reset) = boxed.inner_reset {
-            reset(plugin);
+            // SAFETY: Delegating `[audio-thread]` `reset` to nih-plug.
+            unsafe { reset(plugin) };
         }
     }
 
@@ -3075,21 +3138,23 @@ mod clap {
             return std::ptr::null();
         }
 
-        let requested = CStr::from_ptr(id);
-        let gr_ext_id = CStr::from_bytes_with_nul_unchecked(CLAP_EXT_GAIN_ADJUSTMENT_METERING);
-        if requested == gr_ext_id {
+        // SAFETY: Per CLAP `[thread-safe]` contract, non-null `id` is a valid
+        // NUL-terminated C string for the duration of this call.
+        let requested = unsafe { CStr::from_ptr(id) };
+        if requested == CLAP_EXT_GAIN_ADJUSTMENT_METERING {
             return &CLAP_GAIN_ADJUSTMENT_METERING as *const ClapPluginGainAdjustmentMetering
                 as *const c_void;
         }
 
-        let boxed = &*(plugin as *const ClapGainReductionBox);
+        // SAFETY: `plugin` is a live `ClapGainReductionBox` from `clap_create_plugin`.
+        let boxed = unsafe { &*(plugin as *const ClapGainReductionBox) };
         let Some(get_extension) = boxed.inner_get_extension else {
             return std::ptr::null();
         };
 
-        let inner_ext = get_extension(plugin, id);
-        let state_ext_id = CStr::from_bytes_with_nul_unchecked(CLAP_EXT_STATE);
-        if requested == state_ext_id && !inner_ext.is_null() {
+        // SAFETY: Delegating `get_extension` to nih-plug with valid `plugin` and `id`.
+        let inner_ext = unsafe { get_extension(plugin, id) };
+        if requested == CLAP_EXT_STATE && !inner_ext.is_null() {
             boxed
                 .inner_state
                 .store(inner_ext as *mut ClapPluginState, Ordering::Release);
@@ -3123,17 +3188,21 @@ mod clap {
             return std::ptr::null();
         }
 
-        if CStr::from_ptr(plugin_id) != plugin_descriptor().clap_id() {
+        // SAFETY: Non-null `plugin_id` is a valid NUL-terminated C string per CLAP contract.
+        if unsafe { CStr::from_ptr(plugin_id) } != plugin_descriptor().clap_id() {
             return std::ptr::null();
         }
 
         // Clear any leftover entry on this thread before instantiating OmorePunch.
         let _ = take_last_created_telemetry();
-        let wrapper = ClapWrapper::<OmorePunch>::new(host);
-        let telemetry = take_last_created_telemetry().unwrap_or_default();
+        // SAFETY: `host` is non-null and valid for the plugin lifetime per CLAP contract.
+        let wrapper = unsafe { ClapWrapper::<OmorePunch>::new(host) };
+        let telemetry = take_created_telemetry_or_fallback("CLAP");
 
         let inner_ptr = wrapper.clap_plugin.as_ptr();
-        let inner = &*inner_ptr;
+        // SAFETY: `wrapper` is alive with strong count 1 and owns a valid `clap_plugin`
+        // table; nih-plug callbacks recover `wrapper` exclusively via `plugin_data`.
+        let inner = unsafe { &*inner_ptr };
 
         let boxed = Box::new(ClapGainReductionBox {
             plugin: clap_plugin {
@@ -3161,9 +3230,9 @@ mod clap {
             telemetry,
         });
 
-        // Wrapper ownership transfers into `plugin.plugin_data` and is freed inside
-        // `inner_destroy` when `clap_destroy` runs.
-        std::mem::forget(wrapper);
+        // Wrapper Arc ownership transfers into `plugin.plugin_data` (same raw pointer)
+        // and is reclaimed via `Arc::from_raw` inside `inner_destroy` when `clap_destroy` runs.
+        let _ = Arc::into_raw(wrapper);
 
         // Cast directly from Box::into_raw so the returned pointer preserves full
         // allocation provenance across ClapGainReductionBox for callbacks and Box::from_raw.
@@ -3187,7 +3256,8 @@ mod clap {
         if factory_id.is_null() {
             return std::ptr::null();
         }
-        if CStr::from_ptr(factory_id) == CLAP_PLUGIN_FACTORY_ID {
+        // SAFETY: Non-null `factory_id` is a valid NUL-terminated C string per CLAP contract.
+        if unsafe { CStr::from_ptr(factory_id) } == CLAP_PLUGIN_FACTORY_ID {
             &CLAP_FACTORY as *const clap_plugin_factory as *const c_void
         } else {
             std::ptr::null()
@@ -3206,8 +3276,11 @@ mod clap {
 
 mod vst3 {
     #![allow(non_snake_case)]
+    #![warn(clippy::undocumented_unsafe_blocks)]
 
-    use super::{take_last_created_telemetry, MeterTelemetry, OmorePunch};
+    use super::{
+        take_created_telemetry_or_fallback, take_last_created_telemetry, MeterTelemetry, OmorePunch,
+    };
     use nih_plug::wrapper::setup_logger;
     use nih_plug::wrapper::vst3::{vst3_sys, PluginInfo, Wrapper as Vst3Wrapper};
     use std::ffi::c_void;
@@ -3230,7 +3303,14 @@ mod vst3 {
     use vst3_sys::{com_interface, IID, VstPtr, VST3};
 
     struct ComponentHandlerPtr(VstPtr<dyn IComponentHandler>);
+    // SAFETY: Mirrors nih-plug's Send/Sync wrapper around `VstPtr` (`wrapper/vst3/util.rs`).
+    // Access is serialized by `Vst3GainReductionProxy::component_handler` (`Mutex`).
+    // Active calls into the host (`restart_component`) occur only on UI/main-thread
+    // `IComponent::set_state`, while clearing the slot in `terminate()` or `Drop`
+    // (whichever host thread executes the final COM `release()`) only invokes
+    // thread-safe COM `IUnknown::Release`. Never touched on the audio thread.
     unsafe impl Send for ComponentHandlerPtr {}
+    // SAFETY: See `Send` impl above; shared references only touch the pointer under `Mutex`.
     unsafe impl Sync for ComponentHandlerPtr {}
 
     #[cfg(test)]
@@ -3249,6 +3329,15 @@ mod vst3 {
         unsafe fn get_gain_reduction_value_in_db(&self) -> f64;
     }
 
+    // COM proxy wrapping nih-plug's `Vst3Wrapper<OmorePunch>` to expose
+    // `PreSonus::IGainReductionInfo` and host resynchronization after `set_state`.
+    // Invariants:
+    // - `inner` holds the sole initial COM reference created via `Box::into_raw(Vst3Wrapper::new())`
+    //   and stays non-null and valid until `Drop` calls `(*self.inner).release()`.
+    // - `component_handler` is serialized by a `Mutex` (never touched on the audio thread),
+    //   unlocked before calling `restart_component` on UI/main-thread `set_state`, and
+    //   cleared in `terminate()` / `Drop` (relying on thread-safe COM `IUnknown::Release`).
+    // - `telemetry` is lock-free and safe to read/write across audio, UI, and metering threads.
     #[VST3(implements(
         IComponent,
         IEditController,
@@ -3265,9 +3354,6 @@ mod vst3 {
         component_handler: Mutex<Option<ComponentHandlerPtr>>,
         restarting_params: AtomicBool,
     }
-
-    unsafe impl Send for Vst3GainReductionProxy {}
-    unsafe impl Sync for Vst3GainReductionProxy {}
 
     impl Vst3GainReductionProxy {
         fn clear_component_handler(&self) {
@@ -3286,6 +3372,9 @@ mod vst3 {
                 .ok()
                 .and_then(|guard| guard.as_ref().map(|entry| entry.0.clone()));
             if let Some(handler) = handler {
+                // SAFETY: `handler` is an owned COM `VstPtr` cloned while holding the Mutex
+                // and called after releasing the lock, on the UI/main thread (`IComponent::set_state`),
+                // guarded against recursion by `restarting_params`.
                 unsafe {
                     handler.restart_component(RestartFlags::kParamValuesChanged as i32);
                 }
@@ -3303,6 +3392,9 @@ mod vst3 {
                 "Vst3GainReductionProxy dropped directly without IUnknown::release(); vst3-com vtables would leak"
             );
             self.clear_component_handler();
+            // SAFETY: `self.inner` was created via `Box::into_raw(Vst3Wrapper::new())` with
+            // COM refcount 1 and is owned exclusively by this proxy. Releasing once here
+            // frees the inner wrapper and its vtables; nulling prevents any double release.
             unsafe {
                 if !self.inner.is_null() {
                     (*self.inner).release();
@@ -3312,6 +3404,14 @@ mod vst3 {
         }
     }
 
+    // SAFETY (all COM forwarding impls below: `IPluginBase`, `IComponent`, `IEditController`,
+    // `IAudioProcessor`, `IMidiMapping`, `INoteExpressionController`,
+    // `IProcessContextRequirements`, `IUnitInfo`):
+    // `self.inner` is non-null and points to a live `Vst3Wrapper<OmorePunch>` for the entire
+    // COM lifetime of `Vst3GainReductionProxy` (released only inside `Drop`). Each method
+    // forwards host pointers and VST3 thread contracts 1:1 to `self.inner`; telemetry updates
+    // are lock-free atomics, and `component_handler` / `restart_component` run only on UI/main
+    // thread lifecycle methods (`set_component_handler`, `set_state`, `terminate`).
     impl IPluginBase for Vst3GainReductionProxy {
         unsafe fn initialize(&self, context: *mut c_void) -> tresult {
             (*self.inner).initialize(context)
@@ -3666,12 +3766,16 @@ mod vst3 {
         info: &'static PluginInfo,
     }
 
+    #[warn(unsafe_op_in_unsafe_fn)]
     impl IPluginFactory for Factory {
         unsafe fn get_factory_info(&self, info: *mut PFactoryInfo) -> tresult {
             if info.is_null() {
                 return kInvalidArgument;
             }
-            *info = self.info.create_factory_info();
+            // SAFETY: Non-null `info` is writable for `PFactoryInfo` per VST3 contract.
+            unsafe {
+                *info = self.info.create_factory_info();
+            }
             kResultOk
         }
 
@@ -3683,7 +3787,10 @@ mod vst3 {
             if index != 0 || info.is_null() {
                 return kInvalidArgument;
             }
-            *info = self.info.create_class_info();
+            // SAFETY: Non-null `info` is writable for `PClassInfo` per VST3 contract.
+            unsafe {
+                *info = self.info.create_class_info();
+            }
             kResultOk
         }
 
@@ -3696,33 +3803,45 @@ mod vst3 {
             if obj.is_null() {
                 return kInvalidArgument;
             }
-            *obj = std::ptr::null_mut();
+            // SAFETY: Non-null `obj` is a writable output pointer slot per VST3 contract.
+            unsafe {
+                *obj = std::ptr::null_mut();
+            }
 
             if cid.is_null() || iid.is_null() {
                 return kInvalidArgument;
             }
-            if (*cid).data != *self.info.cid {
+            // SAFETY: Non-null `cid` points to a readable `IID` per VST3 contract.
+            if unsafe { (*cid).data } != *self.info.cid {
                 return kNoInterface;
             }
 
             // Clear any unused entry on this thread before instantiating OmorePunch.
             let _ = take_last_created_telemetry();
             let inner = Box::into_raw(Vst3Wrapper::<OmorePunch>::new());
-            let telemetry = take_last_created_telemetry().unwrap_or_default();
+            let telemetry = take_created_telemetry_or_fallback("VST3");
             #[cfg(test)]
             let test_telemetry = telemetry.clone();
 
-            // Transfer Box ownership to COM refcounting immediately so release() can
-            // drop both the 8 vst3-com vtables and the proxy cleanly on error without
-            // leaving a dangling Box on the stack.
+            // Transfer `Box` ownership to COM refcounting immediately via `Box::into_raw`
+            // (`__refcnt == 1`). On success, `query_interface` bumps `__refcnt` to 2 and
+            // `release()` brings it back to 1 (owned by `*obj`). On failure, `__refcnt`
+            // stays 1 and `release()` decrements it to 0, freeing all 8 vst3-com vtables,
+            // `self.inner` (via `Drop`), and the proxy allocation cleanly without leaving
+            // a dangling `Box` on the stack.
             let proxy_ptr = Box::into_raw(Vst3GainReductionProxy::allocate(
                 inner,
                 telemetry,
                 Mutex::new(None),
                 AtomicBool::new(false),
             ));
-            let result = (*proxy_ptr).query_interface(&*iid, obj);
-            (*proxy_ptr).release();
+            // SAFETY: `proxy_ptr` is freshly allocated (`__refcnt == 1`), `iid` and `obj`
+            // were null-checked above, and `proxy_ptr` is never dereferenced after `release()`.
+            let result = unsafe {
+                let res = (*proxy_ptr).query_interface(&*iid, obj);
+                (*proxy_ptr).release();
+                res
+            };
             if result == kResultOk {
                 #[cfg(test)]
                 TEST_LAST_VST3_TELEMETRY.with(|slot| {
@@ -3730,28 +3849,39 @@ mod vst3 {
                 });
                 kResultOk
             } else {
-                *obj = std::ptr::null_mut();
+                // SAFETY: Non-null `obj` remains writable; guarantee null output on failure.
+                unsafe {
+                    *obj = std::ptr::null_mut();
+                }
                 result
             }
         }
     }
 
+    #[warn(unsafe_op_in_unsafe_fn)]
     impl IPluginFactory2 for Factory {
         unsafe fn get_class_info2(&self, index: i32, info: *mut PClassInfo2) -> tresult {
             if index != 0 || info.is_null() {
                 return kInvalidArgument;
             }
-            *info = self.info.create_class_info_2();
+            // SAFETY: Non-null `info` is writable for `PClassInfo2` per VST3 contract.
+            unsafe {
+                *info = self.info.create_class_info_2();
+            }
             kResultOk
         }
     }
 
+    #[warn(unsafe_op_in_unsafe_fn)]
     impl IPluginFactory3 for Factory {
         unsafe fn get_class_info_unicode(&self, index: i32, info: *mut PClassInfoW) -> tresult {
             if index != 0 || info.is_null() {
                 return kInvalidArgument;
             }
-            *info = self.info.create_class_info_unicode();
+            // SAFETY: Non-null `info` is writable for `PClassInfoW` per VST3 contract.
+            unsafe {
+                *info = self.info.create_class_info_unicode();
+            }
             kResultOk
         }
 
@@ -3760,6 +3890,8 @@ mod vst3 {
         }
     }
 
+    // Each call allocates a new COM `Factory` with refcount 1; ownership transfers to the
+    // VST3 host via `Box::into_raw`, which frees it through `IUnknown::release()`.
     #[no_mangle]
     pub extern "system" fn GetPluginFactory() -> *mut c_void {
         Box::into_raw(Factory::allocate(plugin_info())) as *mut c_void
@@ -6255,15 +6387,11 @@ mod tests {
 
             let get_ext_a = (*plugin_a).get_extension.unwrap();
             let get_ext_b = (*plugin_b).get_extension.unwrap();
-            let gr_ext_id = b"clap.gain-adjustment-metering/0\0";
-            let ext_a = get_ext_a(
-                plugin_a,
-                gr_ext_id.as_ptr() as *const std::ffi::c_char,
-            ) as *const super::clap::ClapPluginGainAdjustmentMetering;
-            let ext_b = get_ext_b(
-                plugin_b,
-                gr_ext_id.as_ptr() as *const std::ffi::c_char,
-            ) as *const super::clap::ClapPluginGainAdjustmentMetering;
+            let gr_ext_id = c"clap.gain-adjustment-metering/0";
+            let ext_a = get_ext_a(plugin_a, gr_ext_id.as_ptr())
+                as *const super::clap::ClapPluginGainAdjustmentMetering;
+            let ext_b = get_ext_b(plugin_b, gr_ext_id.as_ptr())
+                as *const super::clap::ClapPluginGainAdjustmentMetering;
             assert!(!ext_a.is_null() && !ext_b.is_null());
             let get_gr_a = (*ext_a).get.expect("clap GR get callback missing");
             let get_gr_b = (*ext_b).get.expect("clap GR get callback missing");
@@ -6637,10 +6765,9 @@ mod tests {
             let plugin = ((*factory).create_plugin.unwrap())(factory, &host, (*desc).id);
             assert!(((*plugin).init.unwrap())(plugin));
 
-            let params_ext_id = b"clap.params\0";
             let clap_params = ((*plugin).get_extension.unwrap())(
                 plugin,
-                params_ext_id.as_ptr() as *const std::ffi::c_char,
+                c"clap.params".as_ptr(),
             ) as *const TestClapPluginParams;
             assert!(!clap_params.is_null());
 
@@ -7178,10 +7305,9 @@ mod tests {
             let plugin = ((*factory).create_plugin.unwrap())(factory, &host, (*desc).id);
             assert!(((*plugin).init.unwrap())(plugin));
 
-            let params_ext_id = b"clap.params\0";
             let clap_params = ((*plugin).get_extension.unwrap())(
                 plugin,
-                params_ext_id.as_ptr() as *const std::ffi::c_char,
+                c"clap.params".as_ptr(),
             ) as *const TestClapPluginParams;
             assert!(!clap_params.is_null());
 
@@ -7210,10 +7336,9 @@ mod tests {
             assert_eq!(clap_bypass_count, 1);
 
             // Save default state -> remove "bypass" entry -> load legacy state -> verify OFF
-            let state_ext_id = b"clap.state\0";
             let clap_state = ((*plugin).get_extension.unwrap())(
                 plugin,
-                state_ext_id.as_ptr() as *const std::ffi::c_char,
+                c"clap.state".as_ptr(),
             ) as *const TestClapPluginState;
             assert!(!clap_state.is_null());
 
@@ -7748,7 +7873,7 @@ mod tests {
         if extension_id.is_null() {
             return std::ptr::null();
         }
-        if std::ffi::CStr::from_ptr(extension_id).to_bytes_with_nul() == b"clap.params\0" {
+        if std::ffi::CStr::from_ptr(extension_id) == c"clap.params" {
             &TEST_CLAP_HOST_PARAMS_EXT as *const super::clap::ClapHostParams
                 as *const std::ffi::c_void
         } else {
@@ -8130,19 +8255,19 @@ mod tests {
 
             let params_ext_a = ((*plugin_a).get_extension.unwrap())(
                 plugin_a,
-                b"clap.params\0".as_ptr() as *const std::ffi::c_char,
+                c"clap.params".as_ptr(),
             ) as *const TestClapPluginParams;
             let params_ext_b = ((*plugin_b).get_extension.unwrap())(
                 plugin_b,
-                b"clap.params\0".as_ptr() as *const std::ffi::c_char,
+                c"clap.params".as_ptr(),
             ) as *const TestClapPluginParams;
             let state_ext_a = ((*plugin_a).get_extension.unwrap())(
                 plugin_a,
-                b"clap.state\0".as_ptr() as *const std::ffi::c_char,
+                c"clap.state".as_ptr(),
             ) as *const super::clap::ClapPluginState;
             let state_ext_b = ((*plugin_b).get_extension.unwrap())(
                 plugin_b,
-                b"clap.state\0".as_ptr() as *const std::ffi::c_char,
+                c"clap.state".as_ptr(),
             ) as *const super::clap::ClapPluginState;
             assert!(!params_ext_a.is_null() && !params_ext_b.is_null());
             assert!(!state_ext_a.is_null() && !state_ext_b.is_null());
@@ -9470,13 +9595,13 @@ mod tests {
 
             let params_ext = ((*plugin).get_extension.unwrap())(
                 plugin,
-                b"clap.params\0".as_ptr() as *const std::ffi::c_char,
+                c"clap.params".as_ptr(),
             ) as *const TestClapPluginParams;
             assert!(!params_ext.is_null());
 
             let gr_ext = ((*plugin).get_extension.unwrap())(
                 plugin,
-                b"clap.gain-adjustment-metering/0\0".as_ptr() as *const std::ffi::c_char,
+                c"clap.gain-adjustment-metering/0".as_ptr(),
             ) as *const super::clap::ClapPluginGainAdjustmentMetering;
             assert!(!gr_ext.is_null());
             let gr_get = (*gr_ext).get.expect("gain-adjustment-metering.get missing");
@@ -10027,10 +10152,8 @@ mod tests {
             assert!(((*plugin).init.unwrap())(plugin));
 
             let get_ext = (*plugin).get_extension.unwrap();
-            let gr_ext = get_ext(
-                plugin,
-                b"clap.gain-adjustment-metering/0\0".as_ptr() as *const std::ffi::c_char,
-            ) as *const super::clap::ClapPluginGainAdjustmentMetering;
+            let gr_ext = get_ext(plugin, c"clap.gain-adjustment-metering/0".as_ptr())
+                as *const super::clap::ClapPluginGainAdjustmentMetering;
             assert!(!gr_ext.is_null());
             let get_gr = (*gr_ext).get.unwrap();
             assert_eq!(get_gr(plugin), 0.0);
@@ -10038,8 +10161,8 @@ mod tests {
             store_f32_relaxed(&telemetry.current_gr_db, 6.5);
             assert!((get_gr(plugin) - (-6.5)).abs() < 1.0e-5);
 
-            let state_ext = get_ext(plugin, b"clap.state\0".as_ptr() as *const std::ffi::c_char)
-                as *const super::clap::ClapPluginState;
+            let state_ext =
+                get_ext(plugin, c"clap.state".as_ptr()) as *const super::clap::ClapPluginState;
             assert!(!state_ext.is_null());
 
             let mut saved = ClapWriteBuffer { bytes: Vec::new() };
@@ -10155,5 +10278,39 @@ mod tests {
             drop(gr);
             drop(comp);
         }
+    }
+
+    #[test]
+    fn test_telemetry_handoff_nominal_and_fallback() {
+        let _ = take_last_created_telemetry();
+        let _ = take_last_inspectable_telemetry();
+
+        let _plugin = OmorePunch::default();
+        let handed_off = take_created_telemetry_or_fallback("TEST");
+        let inspectable =
+            take_last_inspectable_telemetry().expect("expected inspectable telemetry");
+        assert!(
+            Arc::ptr_eq(&handed_off, &inspectable),
+            "Proxy handoff must return the exact Arc<MeterTelemetry> created by OmorePunch::default()"
+        );
+        assert!(take_last_created_telemetry().is_none());
+
+        #[cfg(not(debug_assertions))]
+        {
+            let fallback = take_created_telemetry_or_fallback("TEST");
+            assert!(
+                !Arc::ptr_eq(&fallback, &handed_off),
+                "Fallback telemetry must be a fresh disconnected instance"
+            );
+            assert_eq!(fallback.host_gain_reduction_db(), 0.0);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "missed thread-local telemetry")]
+    fn test_telemetry_handoff_missing_trips_debug_assert() {
+        let _ = take_last_created_telemetry();
+        let _ = take_created_telemetry_or_fallback("TEST");
     }
 }
