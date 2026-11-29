@@ -3,6 +3,9 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 
 ## [Unreleased]
+### Corrigé
+- **Provenance du pointeur CLAP remis à l'hôte (`clap-pointer-provenance`) :**
+  - Remplacement de `&(*Box::into_raw(boxed)).plugin` par `Box::into_raw(boxed) as *const clap_plugin` dans `mod clap::clap_create_plugin()` (`src/lib.rs`) afin de conserver la provenance complète sur toute l'allocation `ClapGainReductionBox` pour l'ensemble des callbacks et la libération via `Box::from_raw`, avec verrouillage à la compilation de l'invariant `offset_of!(ClapGainReductionBox, plugin) == 0`.
 
 ## [0.4.0] - 2026-11-28
 ### Ajouté

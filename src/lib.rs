@@ -2938,6 +2938,8 @@ mod clap {
         telemetry: Arc<MeterTelemetry>,
     }
 
+    const _: () = assert!(std::mem::offset_of!(ClapGainReductionBox, plugin) == 0);
+
     fn plugin_descriptor() -> &'static PluginDescriptor {
         static DESCRIPTOR: OnceLock<PluginDescriptor> = OnceLock::new();
         DESCRIPTOR.get_or_init(PluginDescriptor::for_plugin::<OmorePunch>)
@@ -3022,10 +3024,14 @@ mod clap {
         if plugin.is_null() {
             return;
         }
-        let boxed = Box::from_raw(plugin as *mut ClapGainReductionBox);
-        if let Some(destroy) = boxed.inner_destroy {
-            destroy(&boxed.plugin);
+        // Forward the full-provenance `plugin` pointer to `inner_destroy` before
+        // reclaiming exclusive ownership with `Box::from_raw`, matching all other
+        // proxy callbacks and avoiding an active `Unique` borrow during `inner_destroy`.
+        let inner_destroy = (*(plugin as *const ClapGainReductionBox)).inner_destroy;
+        if let Some(destroy) = inner_destroy {
+            destroy(plugin);
         }
+        drop(Box::from_raw(plugin as *mut ClapGainReductionBox));
     }
 
     unsafe extern "C" fn clap_deactivate(plugin: *const clap_plugin) {
@@ -3159,7 +3165,9 @@ mod clap {
         // `inner_destroy` when `clap_destroy` runs.
         std::mem::forget(wrapper);
 
-        &(*Box::into_raw(boxed)).plugin
+        // Cast directly from Box::into_raw so the returned pointer preserves full
+        // allocation provenance across ClapGainReductionBox for callbacks and Box::from_raw.
+        Box::into_raw(boxed) as *const clap_plugin
     }
 
     static CLAP_FACTORY: clap_plugin_factory = clap_plugin_factory {
@@ -9956,5 +9964,116 @@ mod tests {
             "Expected OFF snap-to-zero below 1e-5 dB, got {}",
             dsp.gm_gain_db
         );
+    }
+
+    // Single-shot lifecycle target exercising every CLAP callback that reconstructs
+    // `ClapGainReductionBox` from `*const clap_plugin` (including Miri provenance checks
+    // via `cargo +nightly miri test test_clap_proxy_lifecycle_callbacks`; native runs alone
+    // do not detect provenance narrowing because the numeric address is unchanged).
+    #[test]
+    fn test_clap_proxy_lifecycle_callbacks() {
+        use nih_plug::wrapper::clap::{
+            clap_host, clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION,
+        };
+
+        let tracker = ClapHostRescanTracker {
+            rescan_calls: AtomicU32::new(0),
+            last_rescan_flags: AtomicU32::new(0),
+        };
+        let host_name = b"ReaperTestHost\0";
+        let host_vendor = b"CockosTest\0";
+        let host_url = b"https://example.invalid\0";
+        let host_ver = b"7.0\0";
+
+        let host = clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: &tracker as *const ClapHostRescanTracker as *mut std::ffi::c_void,
+            name: host_name.as_ptr() as *const std::ffi::c_char,
+            vendor: host_vendor.as_ptr() as *const std::ffi::c_char,
+            url: host_url.as_ptr() as *const std::ffi::c_char,
+            version: host_ver.as_ptr() as *const std::ffi::c_char,
+            get_extension: Some(test_clap_host_get_extension_with_params),
+            request_restart: Some(test_clap_host_noop),
+            request_process: Some(test_clap_host_noop),
+            request_callback: Some(test_clap_host_noop),
+        };
+
+        unsafe {
+            let init_fn = super::clap::clap_entry.init.expect("clap init missing");
+            assert!(init_fn(std::ptr::null()));
+
+            let get_factory_fn = super::clap::clap_entry
+                .get_factory
+                .expect("clap get_factory missing");
+            let factory =
+                get_factory_fn(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
+            assert!(!factory.is_null());
+
+            let desc = ((*factory).get_plugin_descriptor.unwrap())(factory, 0);
+            assert!(!desc.is_null());
+
+            let plugin = ((*factory).create_plugin.unwrap())(factory, &host, (*desc).id);
+            assert!(!plugin.is_null());
+
+            // Exercise every callback path that reconstructs ClapGainReductionBox from `plugin`.
+            let telemetry = super::clap::test_telemetry(plugin);
+            assert!(((*plugin).init.unwrap())(plugin));
+
+            let get_ext = (*plugin).get_extension.unwrap();
+            let gr_ext = get_ext(
+                plugin,
+                b"clap.gain-adjustment-metering/0\0".as_ptr() as *const std::ffi::c_char,
+            ) as *const super::clap::ClapPluginGainAdjustmentMetering;
+            assert!(!gr_ext.is_null());
+            let get_gr = (*gr_ext).get.unwrap();
+            assert_eq!(get_gr(plugin), 0.0);
+
+            store_f32_relaxed(&telemetry.current_gr_db, 6.5);
+            assert!((get_gr(plugin) - (-6.5)).abs() < 1.0e-5);
+
+            let state_ext = get_ext(plugin, b"clap.state\0".as_ptr() as *const std::ffi::c_char)
+                as *const super::clap::ClapPluginState;
+            assert!(!state_ext.is_null());
+
+            let mut saved = ClapWriteBuffer { bytes: Vec::new() };
+            let ostream = TestClapOStream {
+                ctx: &mut saved as *mut ClapWriteBuffer as *mut std::ffi::c_void,
+                write: Some(test_clap_ostream_write),
+            };
+            assert!(((*state_ext).save.unwrap())(
+                plugin,
+                &ostream as *const TestClapOStream as *const std::ffi::c_void
+            ));
+            assert!(!saved.bytes.is_empty());
+
+            let mut cursor = ClapReadCursor {
+                bytes: &saved.bytes,
+                pos: 0,
+            };
+            let istream = TestClapIStream {
+                ctx: &mut cursor as *mut ClapReadCursor<'_> as *mut std::ffi::c_void,
+                read: Some(test_clap_istream_read),
+            };
+            assert!(((*state_ext).load.unwrap())(
+                plugin,
+                &istream as *const TestClapIStream as *const std::ffi::c_void
+            ));
+            assert_eq!(tracker.rescan_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(get_gr(plugin), 0.0);
+
+            assert!(((*plugin).activate.unwrap())(plugin, 48000.0, 64, 512));
+            assert!(((*plugin).start_processing.unwrap())(plugin));
+
+            store_f32_relaxed(&telemetry.current_gr_db, 4.0);
+            ((*plugin).reset.unwrap())(plugin);
+            assert_eq!(get_gr(plugin), 0.0);
+
+            store_f32_relaxed(&telemetry.current_gr_db, 3.0);
+            ((*plugin).stop_processing.unwrap())(plugin);
+            assert_eq!(get_gr(plugin), 0.0);
+
+            ((*plugin).deactivate.unwrap())(plugin);
+            ((*plugin).destroy.unwrap())(plugin);
+        }
     }
 }
