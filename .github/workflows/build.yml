@@ -71,6 +71,8 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -83,6 +85,9 @@ jobs:
             exit 1
           fi
           echo "ASCII check passed."
+
+      - name: Run Clippy on Library and Tooling Targets
+        run: cargo clippy --workspace --lib --bins -- -D warnings
 
       - name: Run Workspace Unit Tests (Debug / assert_process_allocs)
         run: cargo test --workspace

@@ -65,3 +65,7 @@ Entrée Stéréo (L/R)
                                                                    v
                                                           Sortie Stéréo (L/R)
 ```
+
+## 4. Contrats FFI & Maintenance des Proxys (`mod clap` / `mod vst3`)
+- **Invariants `unsafe` documentés et vérifiés en CI :** `mod clap` et `mod vst3` activent `#![warn(clippy::undocumented_unsafe_blocks)]`, et `#![warn(unsafe_op_in_unsafe_fn)]` est activé sur `mod clap` ainsi que sur les implémentations `Factory` (`IPluginFactory`, `IPluginFactory2`, `IPluginFactory3`) de `mod vst3` (les délégations COM d'une ligne de `Vst3GainReductionProxy` partagent l'invariant documenté sur `self.inner`). La CI (`.github/workflows/build.yml`) applique ces règles via `cargo clippy --workspace --lib --bins -- -D warnings`.
+- **Remise de télémétrie par thread-local (`LAST_CREATED_TELEMETRY`) :** les proxys CLAP et VST3 supposent que `nih-plug` appelle `OmorePunch::default()` exactement une fois, de façon synchrone, sur le thread appelant lors de `ClapWrapper::new` et `Vst3Wrapper::new`. À chaque mise à jour de `nih-plug`, vérifier que ce contrat reste intact : `take_created_telemetry_or_fallback()` émet `nih_debug_assert_failure!` (non-paniquant dans un DAW en build debug, paniquant en tests unitaires) et `nih_warn!` en release en cas de repli inattendu, et les tests d'ABI (`test_clap_gain_adjustment_metering_abi_and_closed_ui`, `test_vst3_gain_reduction_info_abi_and_closed_ui`) valident la parité du GR hôte.
