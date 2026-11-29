@@ -3,6 +3,9 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 
 ## [Unreleased]
+### Corrigé
+- **Fuite des vtables COM sur le chemin d'erreur de `Factory::create_instance()` VST3 (`vst3-create-instance-leak`) :**
+  - Transfert immédiat de `Vst3GainReductionProxy::allocate(...)` vers un pointeur brut via `Box::into_raw` puis appel systématique à `(*proxy_ptr).release()` dans `mod vst3::Factory::create_instance()` (`src/lib.rs`), garantissant la libération complète des 8 vtables `vst3-com`, du proxy et du wrapper interne lorsqu'un hôte demande un `IID` non supporté (sans laisser de `Box` dangling sur la pile).
 
 ## [0.4.0] - 2026-11-28
 ### Ajouté

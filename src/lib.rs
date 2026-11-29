@@ -3288,6 +3288,12 @@ mod vst3 {
 
     impl Drop for Vst3GainReductionProxy {
         fn drop(&mut self) {
+            #[cfg(test)]
+            assert_eq!(
+                self.__refcnt.load(Ordering::Acquire),
+                0,
+                "Vst3GainReductionProxy dropped directly without IUnknown::release(); vst3-com vtables would leak"
+            );
             self.clear_component_handler();
             unsafe {
                 if !self.inner.is_null() {
@@ -3698,23 +3704,24 @@ mod vst3 {
             #[cfg(test)]
             let test_telemetry = telemetry.clone();
 
-            let proxy = Vst3GainReductionProxy::allocate(
+            // Transfer Box ownership to COM refcounting immediately so release() can
+            // drop both the 8 vst3-com vtables and the proxy cleanly on error without
+            // leaving a dangling Box on the stack.
+            let proxy_ptr = Box::into_raw(Vst3GainReductionProxy::allocate(
                 inner,
                 telemetry,
                 Mutex::new(None),
                 AtomicBool::new(false),
-            );
-            let result = proxy.query_interface(&*iid, obj);
+            ));
+            let result = (*proxy_ptr).query_interface(&*iid, obj);
+            (*proxy_ptr).release();
             if result == kResultOk {
                 #[cfg(test)]
                 TEST_LAST_VST3_TELEMETRY.with(|slot| {
                     *slot.borrow_mut() = Some(test_telemetry);
                 });
-                proxy.release();
-                std::mem::forget(proxy);
                 kResultOk
             } else {
-                drop(proxy);
                 *obj = std::ptr::null_mut();
                 result
             }
@@ -9956,5 +9963,78 @@ mod tests {
             "Expected OFF snap-to-zero below 1e-5 dB, got {}",
             dsp.gm_gain_db
         );
+    }
+
+    #[test]
+    fn test_vst3_create_instance_unsupported_iid_releases_proxy() {
+        use super::vst3::IGainReductionInfo;
+        use nih_plug::wrapper::vst3::vst3_sys::base::{
+            kInvalidArgument, kNoInterface, kResultOk, IPluginFactory,
+        };
+        use nih_plug::wrapper::vst3::vst3_sys::vst::IComponent;
+        use nih_plug::wrapper::vst3::vst3_sys::{ComInterface, VstPtr, IID};
+
+        unsafe {
+            let factory_raw = super::vst3::GetPluginFactory();
+            assert!(!factory_raw.is_null());
+            let factory = VstPtr::<dyn IPluginFactory>::owned(factory_raw as *mut *mut _)
+                .expect("Failed to wrap VST3 factory");
+
+            let valid_cid = IID {
+                data: OmorePunch::PLATFORM_VST3_CLASS_ID,
+            };
+            let unknown_cid = IID { data: [0x11; 16] };
+            let unsupported_iid = IID { data: [0xEE; 16] };
+
+            // Null argument checks
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(
+                factory.create_instance(&valid_cid, &<dyn IComponent>::IID, std::ptr::null_mut()),
+                kInvalidArgument
+            );
+            assert_eq!(
+                factory.create_instance(std::ptr::null(), &<dyn IComponent>::IID, &mut obj),
+                kInvalidArgument
+            );
+            assert_eq!(
+                factory.create_instance(&valid_cid, std::ptr::null(), &mut obj),
+                kInvalidArgument
+            );
+
+            // Unknown CID returns kNoInterface without instantiating the proxy
+            obj = 0x1234usize as *mut std::ffi::c_void;
+            assert_eq!(
+                factory.create_instance(&unknown_cid, &<dyn IComponent>::IID, &mut obj),
+                kNoInterface
+            );
+            assert!(obj.is_null());
+
+            // Valid CID with unsupported IID must destroy the proxy via IUnknown::release()
+            // so vst3-com frees all 8 vtables (verified by __refcnt == 0 in Drop).
+            let _ = super::vst3::take_test_vst3_telemetry();
+            for _ in 0..32 {
+                obj = 0x1234usize as *mut std::ffi::c_void;
+                let res = factory.create_instance(&valid_cid, &unsupported_iid, &mut obj);
+                assert_eq!(res, kNoInterface);
+                assert!(obj.is_null());
+                assert!(super::vst3::take_test_vst3_telemetry().is_none());
+            }
+
+            // Nominal creation path still succeeds and releases cleanly through COM refcounting
+            let mut raw_comp = std::ptr::null_mut();
+            assert_eq!(
+                factory.create_instance(&valid_cid, &<dyn IComponent>::IID, &mut raw_comp),
+                kResultOk
+            );
+            assert!(!raw_comp.is_null());
+            let comp = VstPtr::<dyn IComponent>::owned(raw_comp as *mut *mut _)
+                .expect("Failed to wrap IComponent");
+            let gr = comp
+                .cast::<dyn super::vst3::IGainReductionInfo>()
+                .expect("IGainReductionInfo missing on IComponent");
+            assert_eq!(gr.get_gain_reduction_value_in_db(), 0.0);
+            drop(gr);
+            drop(comp);
+        }
     }
 }
