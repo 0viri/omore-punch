@@ -1039,10 +1039,10 @@ impl StereoPunchDsp {
 
         let step = self.clipper_xfade_step;
         let mut other_sum = 0.0_f32;
-        for idx in 0..3 {
+        for (idx, phase) in self.clipper_phases.iter_mut().enumerate() {
             if idx != target_idx {
-                let next = (self.clipper_phases[idx] - step).max(0.0);
-                self.clipper_phases[idx] = next;
+                let next = (*phase - step).max(0.0);
+                *phase = next;
                 other_sum += next;
             }
         }
