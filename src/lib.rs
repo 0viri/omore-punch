@@ -403,6 +403,7 @@ pub struct StereoPunchDsp {
     pub env_gr_db: f32,
     bypass_wet: f32,
     bypass_step: f32,
+    bypass_settled: bool,
 }
 
 impl Default for StereoPunchDsp {
@@ -457,6 +458,7 @@ impl Default for StereoPunchDsp {
             env_gr_db: 0.0,
             bypass_wet: 1.0,
             bypass_step: 0.0,
+            bypass_settled: false,
         };
         dsp.update_ballistics(48000.0, 3.0, 80.0, ReleaseMode::Manual);
         dsp.update_sidechain_hpf(48000.0, 20.0);
@@ -572,14 +574,10 @@ impl StereoPunchDsp {
         self.update_switch_ramp_coeffs(sr);
     }
 
+    /// Resets post-detector audio stages skipped during settled bypass while keeping the
+    /// feed-forward compressor detector and envelopes live for burst-free unbypass.
     #[inline(always)]
-    fn reset_transient_processing_state(&mut self) {
-        self.env_gr_db = 0.0;
-        self.auto_slow_gr_db = 0.0;
-        self.sc_prev_in_l = 0.0;
-        self.sc_prev_in_r = 0.0;
-        self.sc_prev_out_l = 0.0;
-        self.sc_prev_out_r = 0.0;
+    fn reset_bypassed_audio_stage_state(&mut self) {
         self.eq_low_cut.reset();
         self.eq_mid_cut.reset();
         self.eq_high_shelf.reset();
@@ -592,8 +590,20 @@ impl StereoPunchDsp {
     }
 
     #[inline(always)]
+    fn reset_transient_processing_state(&mut self) {
+        self.env_gr_db = 0.0;
+        self.auto_slow_gr_db = 0.0;
+        self.sc_prev_in_l = 0.0;
+        self.sc_prev_in_r = 0.0;
+        self.sc_prev_out_l = 0.0;
+        self.sc_prev_out_r = 0.0;
+        self.reset_bypassed_audio_stage_state();
+    }
+
+    #[inline(always)]
     pub fn sync_bypass_state(&mut self, bypass: bool) {
         self.bypass_wet = if bypass { 0.0 } else { 1.0 };
+        self.bypass_settled = bypass;
         if bypass {
             self.reset_transient_processing_state();
         }
@@ -607,6 +617,7 @@ impl StereoPunchDsp {
         self.gm_presence_ms = 0.0;
         self.gm_gain_db = 0.0;
         self.bypass_wet = 1.0;
+        self.bypass_settled = false;
     }
 
     #[inline(always)]
@@ -1129,6 +1140,9 @@ impl StereoPunchDsp {
         // Advance linear soft-bypass ramp (10 ms) with finite guard
         if !self.bypass_wet.is_finite() {
             self.bypass_wet = if cfg.bypass { 0.0 } else { 1.0 };
+            if cfg.bypass {
+                self.bypass_settled = false;
+            }
         }
         let target_wet = if cfg.bypass { 0.0 } else { 1.0 };
         if self.bypass_wet < target_wet {
@@ -1137,19 +1151,7 @@ impl StereoPunchDsp {
             self.bypass_wet = (self.bypass_wet - self.bypass_step).max(0.0);
         }
 
-        // Settled bypass: bit-transparent sanitized passthrough; keep Gain Match state frozen
-        if cfg.bypass && self.bypass_wet <= 0.0 {
-            self.reset_transient_processing_state();
-            return SampleOutput {
-                out_l: dry_l,
-                out_r: dry_r,
-                gr_db: 0.0,
-                clipped: false,
-                gain_match_db: self.gm_gain_db,
-            };
-        }
-
-        // Update envelope, sidechain filter and EQ coefficients only if parameters changed
+        // Update detector and envelope coefficients only if parameters changed
         self.update_ballistics(
             self.sample_rate,
             cfg.attack_ms,
@@ -1157,12 +1159,6 @@ impl StereoPunchDsp {
             cfg.release_mode,
         );
         self.update_sidechain_hpf(self.sample_rate, cfg.sc_hpf_hz);
-        self.update_eq(
-            self.sample_rate,
-            cfg.eq_low_cut_hz,
-            cfg.eq_mid_cut_db,
-            cfg.eq_high_shelf_db,
-        );
 
         // 1. Input Trim (Drive)
         let input_gain = self.resolve_input_gain(cfg.input_db);
@@ -1226,6 +1222,32 @@ impl StereoPunchDsp {
 
         self.env_gr_db = flush_non_negative_denormal(self.env_gr_db);
         self.auto_slow_gr_db = self.auto_slow_gr_db.min(self.env_gr_db);
+
+        // Settled bypass: detector/envelopes keep tracking live input so unbypass with slow attack
+        // never bursts, while output stays bit-transparent passthrough, GR/clip report 0/false,
+        // Gain Match remains frozen, and bypassed audio stages are reset once on entry.
+        if cfg.bypass && self.bypass_wet <= 0.0 {
+            if !self.bypass_settled {
+                self.reset_bypassed_audio_stage_state();
+                self.bypass_settled = true;
+            }
+            return SampleOutput {
+                out_l: dry_l,
+                out_r: dry_r,
+                gr_db: 0.0,
+                clipped: false,
+                gain_match_db: self.gm_gain_db,
+            };
+        }
+        self.bypass_settled = false;
+
+        // Update EQ coefficients only when active or ramping out of bypass
+        self.update_eq(
+            self.sample_rate,
+            cfg.eq_low_cut_hz,
+            cfg.eq_mid_cut_db,
+            cfg.eq_high_shelf_db,
+        );
 
         // 5. Gain Compensation (Omore Auto-Makeup + Manual Makeup)
         let auto_makeup_db = self.process_auto_makeup_db(cfg);
@@ -8356,6 +8378,300 @@ mod tests {
             "Rapid bypass toggles produced discontinuous step: {}",
             max_rapid_step
         );
+    }
+
+    #[test]
+    fn test_unbypass_slow_attack_no_level_burst() {
+        for &sr in &[44100.0_f32, 48000.0, 96000.0, 192000.0] {
+            let freq_hz = 60.0_f32;
+            let amp = 0.5_f32; // -6 dBFS
+            let w = 2.0 * std::f32::consts::PI * freq_hz / sr;
+            let ramp_10ms = ((BYPASS_RAMP_MS * 0.001 * sr).ceil() as usize).max(1) + 2;
+            let window_100ms = (0.100 * sr) as usize;
+            let half_sec = (0.5 * sr) as usize;
+
+            // 1. Exact D5 reproduction: slow 30 ms attack, -40 dB threshold, 20:1, Auto Makeup ON
+            let mut dsp = StereoPunchDsp::new(sr);
+            let mut cfg = DspConfig {
+                input_db: 0.0,
+                threshold_db: -40.0,
+                ratio: 20.0,
+                attack_ms: 30.0,
+                release_ms: 80.0,
+                release_mode: ReleaseMode::Manual,
+                sc_hpf_hz: 20.0,
+                auto_makeup: true,
+                makeup_db: 0.0,
+                clipper_mode: ClipperMode::Bypass,
+                mix_pct: 100.0,
+                gain_match: false,
+                bypass: false,
+                ..DspConfig::default()
+            };
+
+            let mut steady_peak_l = 0.0_f32;
+            let mut steady_peak_r = 0.0_f32;
+            let mut idx = 0_usize;
+            for n in 0..half_sec {
+                let s = amp * (w * (idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg);
+                if n >= half_sec / 2 {
+                    steady_peak_l = steady_peak_l.max(out.out_l.abs());
+                    steady_peak_r = steady_peak_r.max(out.out_r.abs());
+                }
+                idx += 1;
+            }
+            assert!(steady_peak_l > 0.02 && steady_peak_l < 0.15);
+
+            // Engage bypass for 0.5 s: bit-exact passthrough, gr_db == 0.0, !clipped
+            cfg.bypass = true;
+            let settle_20ms = (0.020 * sr) as usize;
+            for n in 0..half_sec {
+                let s = amp * (w * (idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg);
+                assert_eq!(out.gr_db, 0.0);
+                assert!(!out.clipped);
+                if n >= settle_20ms {
+                    assert_eq!(out.out_l.to_bits(), sanitize_sample(s).to_bits());
+                    assert_eq!(out.out_r.to_bits(), sanitize_sample(-s).to_bits());
+                }
+                idx += 1;
+            }
+
+            // Disengage bypass: ramp stays <= dry peak, and [10 ms..110 ms] stays within +0.5 dB of steady state
+            cfg.bypass = false;
+            let mut ramp_peak_l = 0.0_f32;
+            let mut ramp_peak_r = 0.0_f32;
+            for _ in 0..ramp_10ms {
+                let s = amp * (w * (idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg);
+                ramp_peak_l = ramp_peak_l.max(out.out_l.abs());
+                ramp_peak_r = ramp_peak_r.max(out.out_r.abs());
+                idx += 1;
+            }
+            assert!(
+                ramp_peak_l <= amp + 1.0e-3 && ramp_peak_r <= amp + 1.0e-3,
+                "sr={sr}: unbypass 10 ms ramp overshot dry peak {amp}: L={ramp_peak_l} R={ramp_peak_r}"
+            );
+
+            let mut post_ramp_peak_l = 0.0_f32;
+            let mut post_ramp_peak_r = 0.0_f32;
+            for _ in 0..window_100ms {
+                let s = amp * (w * (idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg);
+                post_ramp_peak_l = post_ramp_peak_l.max(out.out_l.abs());
+                post_ramp_peak_r = post_ramp_peak_r.max(out.out_r.abs());
+                idx += 1;
+            }
+            let excess_l_db = 20.0 * (post_ramp_peak_l / steady_peak_l).log10();
+            let excess_r_db = 20.0 * (post_ramp_peak_r / steady_peak_r).log10();
+            assert!(
+                excess_l_db <= 0.5 && excess_r_db <= 0.5,
+                "sr={sr}: unbypass burst exceeded +0.5 dB above steady state: L=+{excess_l_db:.2} dB R=+{excess_r_db:.2} dB"
+            );
+
+            // 2. Dynamic scenario: loud -> bypass -> silence (0.5 s) -> unbypass on quiet tone (no stale-GR dip)
+            cfg.bypass = true;
+            for _ in 0..half_sec {
+                let out = dsp.process_sample(0.0, 0.0, &cfg);
+                assert_eq!(out.out_l.to_bits(), 0.0_f32.to_bits());
+                assert_eq!(out.out_r.to_bits(), 0.0_f32.to_bits());
+                assert_eq!(out.gr_db, 0.0);
+                assert!(!out.clipped);
+            }
+            assert!(
+                dsp.env_gr_db < 0.5 && dsp.auto_slow_gr_db < 0.5,
+                "sr={sr}: envelope stayed stale during silence in bypass (env={} dB, slow={} dB)",
+                dsp.env_gr_db,
+                dsp.auto_slow_gr_db
+            );
+            let quiet_amp = 0.003162_f32; // -50 dBFS, below -40 dB threshold
+            let cfg_quiet = DspConfig {
+                auto_makeup: false,
+                bypass: false,
+                ..cfg
+            };
+            let mut q_idx = 0_usize;
+            for _ in 0..ramp_10ms {
+                let s = quiet_amp * (w * (q_idx as f32)).sin();
+                dsp.process_sample(s, -s, &cfg_quiet);
+                q_idx += 1;
+            }
+            let mut quiet_peak_l = 0.0_f32;
+            let mut quiet_peak_r = 0.0_f32;
+            for _ in 0..window_100ms {
+                let s = quiet_amp * (w * (q_idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg_quiet);
+                quiet_peak_l = quiet_peak_l.max(out.out_l.abs());
+                quiet_peak_r = quiet_peak_r.max(out.out_r.abs());
+                q_idx += 1;
+            }
+            assert!(
+                quiet_peak_l >= 0.94 * quiet_amp && quiet_peak_r >= 0.94 * quiet_amp,
+                "sr={sr}: quiet unbypass dipped below unity: L={quiet_peak_l} R={quiet_peak_r} (expected ~{quiet_amp})"
+            );
+
+            // 3. Started already bypassed (sync_bypass_state(true)) + loud audio in bypass -> no burst on first unbypass
+            let mut pre_byp = StereoPunchDsp::new(sr);
+            pre_byp.sync_bypass_state(true);
+            assert!(pre_byp.bypass_settled);
+            cfg.bypass = true;
+            let mut idx2 = 0_usize;
+            for _ in 0..half_sec {
+                let s = amp * (w * (idx2 as f32)).sin();
+                let out = pre_byp.process_sample(s, -s, &cfg);
+                assert_eq!(out.out_l.to_bits(), sanitize_sample(s).to_bits());
+                assert_eq!(out.out_r.to_bits(), sanitize_sample(-s).to_bits());
+                assert_eq!(out.gr_db, 0.0);
+                assert!(!out.clipped);
+                idx2 += 1;
+            }
+            cfg.bypass = false;
+            for _ in 0..ramp_10ms {
+                let s = amp * (w * (idx2 as f32)).sin();
+                pre_byp.process_sample(s, -s, &cfg);
+                idx2 += 1;
+            }
+            assert!(!pre_byp.bypass_settled);
+            let mut pre_post_peak = 0.0_f32;
+            for _ in 0..window_100ms {
+                let s = amp * (w * (idx2 as f32)).sin();
+                let out = pre_byp.process_sample(s, -s, &cfg);
+                pre_post_peak = pre_post_peak.max(out.out_l.abs()).max(out.out_r.abs());
+                idx2 += 1;
+            }
+            let pre_excess_db = 20.0 * (pre_post_peak / steady_peak_l).log10();
+            assert!(
+                pre_excess_db <= 0.5,
+                "sr={sr}: pre-bypassed unbypass burst exceeded +0.5 dB: +{pre_excess_db:.2} dB"
+            );
+
+            // 4. AutoPunch + SC HPF 120 Hz + EQ changed while bypassed:
+            // verify one-shot stage reset (bypass_settled), sample-by-sample crossfade fidelity
+            // and click-free residual across the EQ update, and level match against a
+            // never-bypassed reference with identical target EQ (120 Hz).
+            let mut dsp_auto = StereoPunchDsp::new(sr);
+            let mut ref_auto = StereoPunchDsp::new(sr);
+            let mut cfg_auto = DspConfig {
+                release_mode: ReleaseMode::AutoPunch,
+                sc_hpf_hz: 120.0,
+                eq_low_cut_hz: 20.0,
+                eq_mid_cut_db: -12.0,
+                ..cfg
+            };
+            let cfg_ref = DspConfig {
+                eq_low_cut_hz: 120.0,
+                eq_mid_cut_db: 0.0,
+                bypass: false,
+                ..cfg_auto
+            };
+            let w_500 = 2.0 * std::f32::consts::PI * 500.0 / sr;
+            for n in 0..half_sec {
+                let s = amp * (w_500 * (n as f32)).sin();
+                dsp_auto.process_sample(s, -s, &cfg_auto);
+                ref_auto.process_sample(s, -s, &cfg_ref);
+            }
+            assert!(!dsp_auto.bypass_settled);
+
+            cfg_auto.bypass = true;
+            cfg_auto.eq_low_cut_hz = 120.0; // Changed neutral -> active while bypassed
+            cfg_auto.eq_mid_cut_db = 0.0; // Changed active (-12 dB) -> neutral while bypassed
+            let mut verified_one_shot_reset = false;
+            for n in 0..half_sec {
+                let s = amp * (w_500 * ((half_sec + n) as f32)).sin();
+                ref_auto.process_sample(s, -s, &cfg_ref);
+                if n == settle_20ms + 1 {
+                    // Prove reset_bypassed_audio_stage_state() does not re-run once settled
+                    assert!(dsp_auto.bypass_settled);
+                    assert_eq!(dsp_auto.eq_low_cut.z1_l, 0.0);
+                    assert_eq!(dsp_auto.eq_mid_cut.z1_l, 0.0);
+                    dsp_auto.eq_low_cut.z1_l = 1.25e-6;
+                }
+                let out = dsp_auto.process_sample(s, -s, &cfg_auto);
+                if n == settle_20ms + 1 {
+                    assert_eq!(
+                        dsp_auto.eq_low_cut.z1_l, 1.25e-6,
+                        "sr={sr}: settled bypass re-ran audio-stage reset unnecessarily"
+                    );
+                    dsp_auto.eq_low_cut.z1_l = 0.0;
+                    verified_one_shot_reset = true;
+                }
+                assert_eq!(out.gr_db, 0.0);
+                assert!(!out.clipped);
+                if n >= settle_20ms {
+                    assert!(dsp_auto.bypass_settled);
+                    assert_eq!(out.out_l.to_bits(), sanitize_sample(s).to_bits());
+                    assert_eq!(out.out_r.to_bits(), sanitize_sample(-s).to_bits());
+                }
+            }
+            assert!(verified_one_shot_reset);
+
+            cfg_auto.bypass = false;
+            let mut idx3 = 2 * half_sec;
+            let mut prev_err_l = 0.0_f32;
+            let mut prev_err_r = 0.0_f32;
+            let mut max_ideal_err = 0.0_f32;
+            let mut max_err_step = 0.0_f32;
+            let mut auto_ramp_peak_l = 0.0_f32;
+            let mut auto_ramp_peak_r = 0.0_f32;
+            for _ in 0..ramp_10ms {
+                let s = amp * (w_500 * (idx3 as f32)).sin();
+                let dry_l = sanitize_sample(s);
+                let dry_r = sanitize_sample(-s);
+                let r_out = ref_auto.process_sample(s, -s, &cfg_ref);
+                let out = dsp_auto.process_sample(s, -s, &cfg_auto);
+                let wet = dsp_auto.bypass_wet;
+                let ideal_l = dry_l * (1.0 - wet) + r_out.out_l * wet;
+                let ideal_r = dry_r * (1.0 - wet) + r_out.out_r * wet;
+                let err_l = out.out_l - ideal_l;
+                let err_r = out.out_r - ideal_r;
+                max_ideal_err = max_ideal_err.max(err_l.abs()).max(err_r.abs());
+                max_err_step = max_err_step
+                    .max((err_l - prev_err_l).abs())
+                    .max((err_r - prev_err_r).abs());
+                prev_err_l = err_l;
+                prev_err_r = err_r;
+                auto_ramp_peak_l = auto_ramp_peak_l.max(out.out_l.abs());
+                auto_ramp_peak_r = auto_ramp_peak_r.max(out.out_r.abs());
+                idx3 += 1;
+            }
+            assert!(!dsp_auto.bypass_settled);
+            assert!(
+                max_ideal_err <= 2.0e-3,
+                "sr={sr}: unbypass ramp diverged from ideal dry/ref crossfade: max_ideal_err={max_ideal_err:.6}"
+            );
+            assert!(
+                max_err_step <= 5.0e-4,
+                "sr={sr}: unbypass with EQ update produced click in crossfade residual: max_err_step={max_err_step:.6}"
+            );
+            assert!(
+                auto_ramp_peak_l <= amp + 1.0e-3 && auto_ramp_peak_r <= amp + 1.0e-3,
+                "sr={sr}: AutoPunch unbypass ramp overshot dry peak {amp}: L={auto_ramp_peak_l} R={auto_ramp_peak_r}"
+            );
+
+            let mut auto_post_peak_l = 0.0_f32;
+            let mut auto_post_peak_r = 0.0_f32;
+            let mut ref_post_peak_l = 0.0_f32;
+            let mut ref_post_peak_r = 0.0_f32;
+            for _ in 0..window_100ms {
+                let s = amp * (w_500 * (idx3 as f32)).sin();
+                let r_out = ref_auto.process_sample(s, -s, &cfg_ref);
+                let out = dsp_auto.process_sample(s, -s, &cfg_auto);
+                ref_post_peak_l = ref_post_peak_l.max(r_out.out_l.abs());
+                ref_post_peak_r = ref_post_peak_r.max(r_out.out_r.abs());
+                auto_post_peak_l = auto_post_peak_l.max(out.out_l.abs());
+                auto_post_peak_r = auto_post_peak_r.max(out.out_r.abs());
+                idx3 += 1;
+            }
+            let auto_diff_l_db = 20.0 * (auto_post_peak_l / ref_post_peak_l).log10();
+            let auto_diff_r_db = 20.0 * (auto_post_peak_r / ref_post_peak_r).log10();
+            assert!(
+                auto_diff_l_db.abs() <= 0.5 && auto_diff_r_db.abs() <= 0.5,
+                "sr={sr}: AutoPunch+SCHPF+EQ120 unbypass diverged from never-bypassed reference by > 0.5 dB: L={auto_diff_l_db:+.2} dB R={auto_diff_r_db:+.2} dB"
+            );
+            assert!(!dsp_auto.eq_low_cut.coeffs.neutral);
+            assert_eq!(dsp_auto.eq_low_cut_wet, 1.0);
+        }
     }
 
     #[test]
