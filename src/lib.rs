@@ -29,6 +29,8 @@ const GAIN_MATCH_MIN_DB: f32 = -24.0;
 const GAIN_MATCH_MAX_DB: f32 = 24.0;
 const BYPASS_RAMP_MS: f32 = 10.0;
 const EQ_LOW_CUT_BYPASS_RAMP_MS: f32 = 15.0;
+const AUTO_MAKEUP_RAMP_MS: f32 = 15.0;
+const CLIPPER_XFADE_MS: f32 = 10.0;
 const METER_PEAK_RELEASE_MS: f32 = 85.0;
 
 // ----------------------------------------------------------------------------
@@ -63,6 +65,13 @@ fn flush_non_negative_denormal(x: f32) -> f32 {
     }
 }
 
+/// C1-continuous smoothstep on [0.0, 1.0]: exact 0.0 and 1.0 at endpoints with zero end slope.
+#[inline(always)]
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 #[inline(always)]
 pub fn sanitize_sample(x: f32) -> f32 {
     flush_denormal(x).clamp(-SAFETY_CLAMP_LIMIT, SAFETY_CLAMP_LIMIT)
@@ -95,6 +104,17 @@ pub enum ClipperMode {
     #[id = "bypass_clip"]
     #[name = "Bypass Clipper"]
     Bypass,
+}
+
+impl ClipperMode {
+    #[inline(always)]
+    const fn index(self) -> usize {
+        match self {
+            ClipperMode::SoftClip => 0,
+            ClipperMode::HardClip => 1,
+            ClipperMode::Bypass => 2,
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -344,6 +364,12 @@ pub struct StereoPunchDsp {
     eq_low_cut_ramp_step: f32,
     eq_low_cut_primed: bool,
     last_active_low_cut_hz: f32,
+    auto_makeup_phase: f32,
+    auto_makeup_ramp_step: f32,
+    auto_makeup_primed: bool,
+    clipper_phases: [f32; 3],
+    clipper_xfade_step: f32,
+    clipper_primed: bool,
     cached_input_db: f32,
     cached_input_gain: f32,
     cached_ceiling_db: f32,
@@ -392,6 +418,12 @@ impl Default for StereoPunchDsp {
             eq_low_cut_ramp_step: 0.0,
             eq_low_cut_primed: false,
             last_active_low_cut_hz: 20.51,
+            auto_makeup_phase: 0.0,
+            auto_makeup_ramp_step: 0.0,
+            auto_makeup_primed: false,
+            clipper_phases: [1.0, 0.0, 0.0],
+            clipper_xfade_step: 0.0,
+            clipper_primed: false,
             cached_input_db: 0.0,
             cached_input_gain: 1.0,
             cached_ceiling_db: 0.0,
@@ -415,6 +447,7 @@ impl Default for StereoPunchDsp {
         dsp.update_gain_match_coeffs(48000.0);
         dsp.update_bypass_coeff(48000.0);
         dsp.update_eq_ramp_coeff(48000.0);
+        dsp.update_switch_ramp_coeffs(48000.0);
         dsp
     }
 }
@@ -467,6 +500,15 @@ impl StereoPunchDsp {
     }
 
     #[inline(always)]
+    fn update_switch_ramp_coeffs(&mut self, sample_rate: f32) {
+        let sr = self.sanitize_sample_rate(sample_rate);
+        let makeup_samples = (AUTO_MAKEUP_RAMP_MS * 0.001 * sr).max(1.0);
+        self.auto_makeup_ramp_step = 1.0 / makeup_samples;
+        let clip_samples = (CLIPPER_XFADE_MS * 0.001 * sr).max(1.0);
+        self.clipper_xfade_step = 1.0 / clip_samples;
+    }
+
+    #[inline(always)]
     fn resolve_input_gain(&mut self, input_db: f32) -> f32 {
         let db = if input_db.is_finite() { input_db } else { 0.0 };
         if db != self.cached_input_db || !self.cached_input_gain.is_finite() {
@@ -510,6 +552,7 @@ impl StereoPunchDsp {
         self.update_gain_match_coeffs(sr);
         self.update_bypass_coeff(sr);
         self.update_eq_ramp_coeff(sr);
+        self.update_switch_ramp_coeffs(sr);
     }
 
     #[inline(always)]
@@ -525,6 +568,10 @@ impl StereoPunchDsp {
         self.eq_high_shelf.reset();
         self.eq_low_cut_wet = 0.0;
         self.eq_low_cut_primed = false;
+        self.auto_makeup_phase = 0.0;
+        self.auto_makeup_primed = false;
+        self.clipper_phases = [1.0, 0.0, 0.0];
+        self.clipper_primed = false;
     }
 
     #[inline(always)]
@@ -910,6 +957,148 @@ impl StereoPunchDsp {
         (clamped, is_over)
     }
 
+    /// Computes auto-makeup gain in dB with an activation ramp (AUTO_MAKEUP_RAMP_MS,
+    /// C1-smooth at endpoints, C0-continuous on mid-ramp reversal) so toggling Auto Makeup
+    /// ON/OFF never produces an audible gain step.
+    #[inline(always)]
+    fn process_auto_makeup_db(&mut self, cfg: &DspConfig) -> f32 {
+        let target = if cfg.auto_makeup && cfg.ratio.is_finite() && cfg.ratio > 1.01 {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        if !self.auto_makeup_phase.is_finite() || !self.auto_makeup_primed {
+            self.auto_makeup_phase = target;
+            self.auto_makeup_primed = true;
+        } else if self.auto_makeup_phase < target {
+            self.auto_makeup_phase = (self.auto_makeup_phase + self.auto_makeup_ramp_step).min(1.0);
+        } else if self.auto_makeup_phase > target {
+            self.auto_makeup_phase = (self.auto_makeup_phase - self.auto_makeup_ramp_step).max(0.0);
+        }
+
+        if self.auto_makeup_phase <= 0.0 {
+            return 0.0;
+        }
+        if !cfg.threshold_db.is_finite() || !cfg.ratio.is_finite() || cfg.ratio <= 1.0 {
+            return 0.0;
+        }
+        let full_auto_db = (-cfg.threshold_db) * (1.0 - 1.0 / cfg.ratio) * 0.35;
+        if self.auto_makeup_phase >= 1.0 {
+            full_auto_db
+        } else {
+            full_auto_db * smoothstep01(self.auto_makeup_phase)
+        }
+    }
+
+    #[inline(always)]
+    fn apply_clipper_mode(mode: ClipperMode, eq_l: f32, eq_r: f32, ceiling_lin: f32) -> (f32, f32) {
+        match mode {
+            ClipperMode::SoftClip => {
+                let (cl_l, _) = Self::soft_clip_channel(eq_l, ceiling_lin);
+                let (cl_r, _) = Self::soft_clip_channel(eq_r, ceiling_lin);
+                (cl_l, cl_r)
+            }
+            ClipperMode::HardClip => (
+                eq_l.clamp(-ceiling_lin, ceiling_lin),
+                eq_r.clamp(-ceiling_lin, ceiling_lin),
+            ),
+            ClipperMode::Bypass => (eq_l, eq_r),
+        }
+    }
+
+    /// Processes the output clipper with a 3-mode simplex crossfade (CLIPPER_XFADE_MS,
+    /// C1-smooth at endpoints and C0-continuous on mid-ramp reversals or 3-mode switches).
+    /// Zero extra overhead and bit-exact when settled; SoftClip <-> HardClip stays strictly
+    /// bounded by ceiling_lin; Bypass -> SoftClip/HardClip ramps smoothly from unclipped
+    /// input down to ceiling_lin over CLIPPER_XFADE_MS to avoid a step click.
+    #[inline(always)]
+    fn process_clipper(
+        &mut self,
+        eq_l: f32,
+        eq_r: f32,
+        mode: ClipperMode,
+        ceiling_lin: f32,
+    ) -> (f32, f32, bool) {
+        let target_idx = mode.index();
+        let over = eq_l.abs() > ceiling_lin || eq_r.abs() > ceiling_lin;
+        let settled_clipped = mode != ClipperMode::Bypass && over;
+
+        let phases_valid = self.clipper_phases[0].is_finite()
+            && self.clipper_phases[1].is_finite()
+            && self.clipper_phases[2].is_finite();
+        if !self.clipper_primed || !phases_valid {
+            self.clipper_phases = [0.0, 0.0, 0.0];
+            self.clipper_phases[target_idx] = 1.0;
+            self.clipper_primed = true;
+        }
+
+        if self.clipper_phases[target_idx] >= 1.0 {
+            let (out_l, out_r) = Self::apply_clipper_mode(mode, eq_l, eq_r, ceiling_lin);
+            return (out_l, out_r, settled_clipped);
+        }
+
+        let step = self.clipper_xfade_step;
+        let mut other_sum = 0.0_f32;
+        for idx in 0..3 {
+            if idx != target_idx {
+                let next = (self.clipper_phases[idx] - step).max(0.0);
+                self.clipper_phases[idx] = next;
+                other_sum += next;
+            }
+        }
+        self.clipper_phases[target_idx] = (1.0 - other_sum).clamp(0.0, 1.0);
+
+        if self.clipper_phases[target_idx] >= 1.0 {
+            self.clipper_phases = [0.0, 0.0, 0.0];
+            self.clipper_phases[target_idx] = 1.0;
+            let (out_l, out_r) = Self::apply_clipper_mode(mode, eq_l, eq_r, ceiling_lin);
+            return (out_l, out_r, settled_clipped);
+        }
+
+        let w0 = smoothstep01(self.clipper_phases[0]);
+        let w1 = smoothstep01(self.clipper_phases[1]);
+        let w2 = smoothstep01(self.clipper_phases[2]);
+        let sum_w = w0 + w1 + w2;
+        let inv_sum = if sum_w > 0.0 && sum_w.is_finite() {
+            1.0 / sum_w
+        } else {
+            let (out_l, out_r) = Self::apply_clipper_mode(mode, eq_l, eq_r, ceiling_lin);
+            return (out_l, out_r, settled_clipped);
+        };
+
+        let mut out_l = 0.0_f32;
+        let mut out_r = 0.0_f32;
+        if w0 > 0.0 {
+            let (sl, sr) =
+                Self::apply_clipper_mode(ClipperMode::SoftClip, eq_l, eq_r, ceiling_lin);
+            let w = w0 * inv_sum;
+            out_l += sl * w;
+            out_r += sr * w;
+        }
+        if w1 > 0.0 {
+            let (hl, hr) =
+                Self::apply_clipper_mode(ClipperMode::HardClip, eq_l, eq_r, ceiling_lin);
+            let w = w1 * inv_sum;
+            out_l += hl * w;
+            out_r += hr * w;
+        }
+        if w2 > 0.0 {
+            let w = w2 * inv_sum;
+            out_l += eq_l * w;
+            out_r += eq_r * w;
+        }
+        if w2 <= 0.0 {
+            // Prevent 1-ULP f32 rounding overshoot above ceiling_lin when blending SoftClip and HardClip.
+            out_l = out_l.clamp(-ceiling_lin, ceiling_lin);
+            out_r = out_r.clamp(-ceiling_lin, ceiling_lin);
+        }
+
+        // Report clipping whenever any active clipping curve (SoftClip or HardClip) has non-zero weight
+        // and the input exceeds ceiling_lin, matching actual clipping activity during crossfades.
+        let active_clipped = (w0 > 0.0 || w1 > 0.0) && over;
+        (out_l, out_r, active_clipped)
+    }
+
     /// Processes a single stereo sample frame without allocations or locks.
     #[inline(always)]
     pub fn process_sample(&mut self, raw_l: f32, raw_r: f32, cfg: &DspConfig) -> SampleOutput {
@@ -1019,11 +1208,7 @@ impl StereoPunchDsp {
         self.auto_slow_gr_db = self.auto_slow_gr_db.min(self.env_gr_db);
 
         // 5. Gain Compensation (Omore Auto-Makeup + Manual Makeup)
-        let auto_makeup_db = if cfg.auto_makeup && cfg.ratio > 1.01 {
-            (-cfg.threshold_db) * (1.0 - 1.0 / cfg.ratio) * 0.35
-        } else {
-            0.0
-        };
+        let auto_makeup_db = self.process_auto_makeup_db(cfg);
         let total_makeup_db = auto_makeup_db + cfg.makeup_db;
         let comp_gain = 10.0_f32.powf((-self.env_gr_db + total_makeup_db) * 0.05);
 
@@ -1035,24 +1220,10 @@ impl StereoPunchDsp {
         let (eq_l, eq_r) = self.eq_mid_cut.process_sample(eq_l, eq_r);
         let (eq_l, eq_r) = self.eq_high_shelf.process_sample(eq_l, eq_r);
 
-        // 6. Final Clipper Stage (Soft Knee Saturation + Hard Ceiling)
+        // 6. Final Clipper Stage (Soft Knee Saturation + Hard Ceiling + C1 Mode Crossfade)
         let ceiling_lin = self.resolve_ceiling_lin(cfg.ceiling_db);
-        let (wet_l, wet_r, clipped) = match cfg.clipper_mode {
-            ClipperMode::SoftClip => {
-                let (cl_l, over_l) = Self::soft_clip_channel(eq_l, ceiling_lin);
-                let (cl_r, over_r) = Self::soft_clip_channel(eq_r, ceiling_lin);
-                (cl_l, cl_r, over_l || over_r)
-            }
-            ClipperMode::HardClip => {
-                let over = eq_l.abs() > ceiling_lin || eq_r.abs() > ceiling_lin;
-                (
-                    eq_l.clamp(-ceiling_lin, ceiling_lin),
-                    eq_r.clamp(-ceiling_lin, ceiling_lin),
-                    over,
-                )
-            }
-            ClipperMode::Bypass => (eq_l, eq_r, false),
-        };
+        let (wet_l, wet_r, clipped) =
+            self.process_clipper(eq_l, eq_r, cfg.clipper_mode, ceiling_lin);
 
         // 7. Parallel Mix (Dry / Wet %)
         // Bit-exact dry path at 0.0% mix
@@ -4364,6 +4535,318 @@ mod tests {
         let low_out = dsp.process_sample(0.25, -0.25, &soft_cfg);
         assert!((low_out.out_l - 0.25).abs() < 1.0e-6);
         assert!((low_out.out_r + 0.25).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn test_auto_makeup_and_clipper_mode_switch_no_clicks() {
+        let base_cfg = DspConfig {
+            input_db: 0.0,
+            threshold_db: 0.0,
+            ratio: 1.0,
+            attack_ms: 3.0,
+            release_ms: 80.0,
+            auto_makeup: false,
+            makeup_db: 0.0,
+            clipper_mode: ClipperMode::Bypass,
+            ceiling_db: 0.0,
+            mix_pct: 100.0,
+            ..DspConfig::default()
+        };
+
+        for &sr in &[44100.0_f32, 48000.0, 96000.0, 192000.0] {
+            let freq_hz = 60.0_f32;
+            let w = 2.0 * std::f32::consts::PI * freq_hz / sr;
+            let period_samples = (sr / freq_hz).round() as usize;
+            let settle_makeup = ((0.025 * sr).round() as usize).max(1);
+            let settle_clip = ((0.020 * sr).round() as usize).max(1);
+
+            // 1. Auto Makeup OFF <-> ON switches at (-20 dB, 4:1) and (-40 dB, 20:1)
+            let amp_mk = 0.5_f32; // -6 dBFS
+            for &(thr_db, ratio) in &[(-20.0_f32, 4.0_f32), (-40.0_f32, 20.0_f32)] {
+                let expected_auto_db = (-thr_db) * (1.0 - 1.0 / ratio) * 0.35;
+                for &(start_on, end_on) in &[(false, true), (true, false)] {
+                    let start_cfg = DspConfig {
+                        threshold_db: thr_db,
+                        ratio,
+                        auto_makeup: start_on,
+                        ..base_cfg
+                    };
+                    let end_cfg = DspConfig {
+                        auto_makeup: end_on,
+                        ..start_cfg
+                    };
+
+                    for phase_idx in 0..8_usize {
+                        let warmup = ((0.150 * sr) as usize) + (period_samples * phase_idx) / 8;
+                        let mut dsp = StereoPunchDsp::new(sr);
+                        let mut prev_l = 0.0_f32;
+                        let mut prev_r = 0.0_f32;
+                        let mut pre_steady_slope = 0.0_f32;
+
+                        for n in 0..warmup {
+                            let s = amp_mk * (w * (n as f32)).sin();
+                            let out = dsp.process_sample(s, -s, &start_cfg);
+                            if n > warmup / 2 {
+                                pre_steady_slope = pre_steady_slope
+                                    .max((out.out_l - prev_l).abs())
+                                    .max((out.out_r - prev_r).abs());
+                            }
+                            prev_l = out.out_l;
+                            prev_r = out.out_r;
+                        }
+
+                        // Measure post-switch steady natural slope on an independent reference
+                        let mut ref_dsp = StereoPunchDsp::new(sr);
+                        let mut ref_prev = 0.0_f32;
+                        let mut post_steady_slope = 0.0_f32;
+                        for n in 0..warmup {
+                            let s = amp_mk * (w * (n as f32)).sin();
+                            let out = ref_dsp.process_sample(s, -s, &end_cfg);
+                            if n > warmup / 2 {
+                                post_steady_slope =
+                                    post_steady_slope.max((out.out_l - ref_prev).abs());
+                            }
+                            ref_prev = out.out_l;
+                        }
+                        let limit = 1.5 * pre_steady_slope.max(post_steady_slope);
+                        let mut max_step = 0.0_f32;
+
+                        for k in 0..settle_makeup {
+                            let idx = warmup + k;
+                            let s = amp_mk * (w * (idx as f32)).sin();
+                            let out = dsp.process_sample(s, -s, &end_cfg);
+                            assert!(out.out_l.is_finite() && out.out_r.is_finite());
+                            max_step = max_step
+                                .max((out.out_l - prev_l).abs())
+                                .max((out.out_r - prev_r).abs());
+                            prev_l = out.out_l;
+                            prev_r = out.out_r;
+                        }
+
+                        assert!(
+                            max_step <= limit,
+                            "sr={sr} auto_makeup {start_on}->{end_on} ({thr_db}dB/{ratio}:1) phase={phase_idx}: step {max_step:.6} > limit {limit:.6}"
+                        );
+                        let expected_phase = if end_on { 1.0_f32 } else { 0.0_f32 };
+                        assert_eq!(
+                            dsp.auto_makeup_phase, expected_phase,
+                            "sr={sr} auto_makeup did not settle to exact {expected_phase}"
+                        );
+
+                        // Static accuracy once settled matches exact formula
+                        let probe_idx = warmup + settle_makeup;
+                        let probe_s = amp_mk * (w * (probe_idx as f32)).sin();
+                        let out = dsp.process_sample(probe_s, -probe_s, &end_cfg);
+                        let expected_db = if end_on { expected_auto_db } else { 0.0 };
+                        let expected_gain = 10.0_f32.powf((-dsp.env_gr_db + expected_db) * 0.05);
+                        assert!(
+                            (out.out_l - probe_s * expected_gain).abs() < 1.0e-5,
+                            "sr={sr} settled auto_makeup gain mismatch"
+                        );
+                    }
+                }
+            }
+
+            // Auto Makeup mid-ramp reversal (OFF -> ON for 7 ms -> OFF)
+            {
+                let cfg_off = DspConfig {
+                    threshold_db: -40.0,
+                    ratio: 20.0,
+                    auto_makeup: false,
+                    ..base_cfg
+                };
+                let cfg_on = DspConfig {
+                    auto_makeup: true,
+                    ..cfg_off
+                };
+                let mut dsp = StereoPunchDsp::new(sr);
+                let mut ref_on = StereoPunchDsp::new(sr);
+                let mut prev = 0.0_f32;
+                let mut ref_prev = 0.0_f32;
+                let mut on_slope = 0.0_f32;
+                let warmup = (0.150 * sr) as usize;
+                for n in 0..warmup {
+                    let s = amp_mk * (w * (n as f32)).sin();
+                    prev = dsp.process_sample(s, s, &cfg_off).out_l;
+                    let ro = ref_on.process_sample(s, s, &cfg_on).out_l;
+                    if n > warmup / 2 {
+                        on_slope = on_slope.max((ro - ref_prev).abs());
+                    }
+                    ref_prev = ro;
+                }
+                let mut rev_max = 0.0_f32;
+                let mut idx = warmup;
+                for _ in 0..((0.007 * sr) as usize) {
+                    let s = amp_mk * (w * (idx as f32)).sin();
+                    let o = dsp.process_sample(s, s, &cfg_on).out_l;
+                    rev_max = rev_max.max((o - prev).abs());
+                    prev = o;
+                    idx += 1;
+                }
+                assert!(dsp.auto_makeup_phase > 0.1 && dsp.auto_makeup_phase < 0.9);
+                for _ in 0..settle_makeup {
+                    let s = amp_mk * (w * (idx as f32)).sin();
+                    let o = dsp.process_sample(s, s, &cfg_off).out_l;
+                    rev_max = rev_max.max((o - prev).abs());
+                    prev = o;
+                    idx += 1;
+                }
+                assert!(
+                    rev_max <= 1.5 * on_slope,
+                    "sr={sr} auto_makeup mid-ramp reversal step {rev_max:.6} > limit"
+                );
+                assert_eq!(dsp.auto_makeup_phase, 0.0);
+            }
+
+            // 2. Clipper Mode transitions: all 6 directed pairs at +6 dB over ceiling
+            let amp_clip = 1.0_f32;
+            let ceil_db = -6.0_f32;
+            let ceil_lin = db_to_lin(ceil_db);
+            let max_dry_slope = amp_clip * w;
+            let modes = [ClipperMode::SoftClip, ClipperMode::HardClip, ClipperMode::Bypass];
+
+            for &from_mode in &modes {
+                for &to_mode in &modes {
+                    if from_mode == to_mode {
+                        continue;
+                    }
+                    let start_cfg = DspConfig {
+                        clipper_mode: from_mode,
+                        ceiling_db: ceil_db,
+                        ..base_cfg
+                    };
+                    let end_cfg = DspConfig {
+                        clipper_mode: to_mode,
+                        ..start_cfg
+                    };
+
+                    for phase_idx in 0..12_usize {
+                        let warmup = ((0.050 * sr) as usize) + (period_samples * phase_idx) / 12;
+                        let mut dsp = StereoPunchDsp::new(sr);
+                        let mut prev_l = 0.0_f32;
+                        let mut prev_r = 0.0_f32;
+
+                        for n in 0..warmup {
+                            let s = amp_clip * (w * (n as f32)).sin();
+                            let out = dsp.process_sample(s, -s, &start_cfg);
+                            prev_l = out.out_l;
+                            prev_r = out.out_r;
+                        }
+
+                        let mut max_step = 0.0_f32;
+                        for k in 0..settle_clip {
+                            let idx = warmup + k;
+                            let s = amp_clip * (w * (idx as f32)).sin();
+                            let out = dsp.process_sample(s, -s, &end_cfg);
+                            assert!(out.out_l.is_finite() && out.out_r.is_finite());
+                            max_step = max_step
+                                .max((out.out_l - prev_l).abs())
+                                .max((out.out_r - prev_r).abs());
+                            if from_mode != ClipperMode::Bypass && to_mode != ClipperMode::Bypass {
+                                assert!(
+                                    out.out_l.abs() <= ceil_lin && out.out_r.abs() <= ceil_lin,
+                                    "sr={sr} {from_mode:?}->{to_mode:?} exceeded ceiling {ceil_lin}"
+                                );
+                            } else {
+                                // During Bypass <-> Soft/Hard crossfades, output stays strictly
+                                // bounded by the unclipped input magnitude (no overshoot).
+                                assert!(
+                                    out.out_l.abs() <= s.abs() + 1.0e-5
+                                        && out.out_r.abs() <= s.abs() + 1.0e-5,
+                                    "sr={sr} {from_mode:?}->{to_mode:?} overshot input magnitude"
+                                );
+                            }
+                            let any_clip_active = dsp.clipper_phases[ClipperMode::SoftClip.index()]
+                                > 0.0
+                                || dsp.clipper_phases[ClipperMode::HardClip.index()] > 0.0;
+                            let expected_clipped = any_clip_active && s.abs() > ceil_lin;
+                            assert_eq!(
+                                out.clipped, expected_clipped,
+                                "sr={sr} {from_mode:?}->{to_mode:?} phase={phase_idx} k={k}: clipped flag mismatch"
+                            );
+                            prev_l = out.out_l;
+                            prev_r = out.out_r;
+                        }
+
+                        assert!(
+                            max_step <= 1.5 * max_dry_slope,
+                            "sr={sr} clipper {from_mode:?}->{to_mode:?} phase={phase_idx}: step {max_step:.6} > 1.5x slope {:.6}",
+                            1.5 * max_dry_slope
+                        );
+
+                        // Once settled, phases must be an exact unit vector, output bit-exact,
+                        // and ceiling strictly enforced when targeting SoftClip or HardClip.
+                        for (i, &p) in dsp.clipper_phases.iter().enumerate() {
+                            let expected_p = if i == to_mode.index() { 1.0 } else { 0.0 };
+                            assert_eq!(p, expected_p);
+                        }
+                        let mut ref_dsp = StereoPunchDsp::new(sr);
+                        let ref_out = ref_dsp.process_sample(0.9, -0.9, &end_cfg);
+                        let settled_out = dsp.process_sample(0.9, -0.9, &end_cfg);
+                        assert_eq!(settled_out.out_l.to_bits(), ref_out.out_l.to_bits());
+                        assert_eq!(settled_out.out_r.to_bits(), ref_out.out_r.to_bits());
+                        if to_mode != ClipperMode::Bypass {
+                            assert!(
+                                settled_out.out_l.abs() <= ceil_lin
+                                    && settled_out.out_r.abs() <= ceil_lin
+                                    && settled_out.clipped,
+                                "sr={sr} {from_mode:?}->{to_mode:?}: ceiling not strictly enforced once settled"
+                            );
+                        } else {
+                            assert!(!settled_out.clipped);
+                        }
+                    }
+                }
+            }
+
+            // 3. Clipper mid-ramp reversal (Soft -> Bypass -> Soft) and rapid 3-mode switch (Soft -> Bypass -> Hard)
+            for &third_mode in &[ClipperMode::SoftClip, ClipperMode::HardClip] {
+                let cfg_soft = DspConfig {
+                    clipper_mode: ClipperMode::SoftClip,
+                    ceiling_db: ceil_db,
+                    ..base_cfg
+                };
+                let cfg_byp = DspConfig {
+                    clipper_mode: ClipperMode::Bypass,
+                    ..cfg_soft
+                };
+                let cfg_third = DspConfig {
+                    clipper_mode: third_mode,
+                    ..cfg_soft
+                };
+
+                let mut dsp = StereoPunchDsp::new(sr);
+                let mut prev = 0.0_f32;
+                let mut idx = 0_usize;
+                for _ in 0..((0.050 * sr) as usize) {
+                    let s = amp_clip * (w * (idx as f32)).sin();
+                    prev = dsp.process_sample(s, s, &cfg_soft).out_l;
+                    idx += 1;
+                }
+                let mut max_step = 0.0_f32;
+                for _ in 0..((0.004 * sr) as usize) {
+                    let s = amp_clip * (w * (idx as f32)).sin();
+                    let o = dsp.process_sample(s, s, &cfg_byp).out_l;
+                    max_step = max_step.max((o - prev).abs());
+                    prev = o;
+                    idx += 1;
+                }
+                assert!(dsp.clipper_phases[ClipperMode::SoftClip.index()] > 0.1);
+                assert!(dsp.clipper_phases[ClipperMode::Bypass.index()] > 0.1);
+                for _ in 0..settle_clip {
+                    let s = amp_clip * (w * (idx as f32)).sin();
+                    let o = dsp.process_sample(s, s, &cfg_third).out_l;
+                    max_step = max_step.max((o - prev).abs());
+                    prev = o;
+                    idx += 1;
+                }
+                assert!(
+                    max_step <= 1.5 * max_dry_slope,
+                    "sr={sr} clipper Soft->Bypass->{third_mode:?} step {max_step:.6} > limit"
+                );
+                assert_eq!(dsp.clipper_phases[third_mode.index()], 1.0);
+            }
+        }
     }
 
     #[test]
@@ -9401,6 +9884,16 @@ mod tests {
                 reference.eq_low_cut_ramp_step.to_bits(),
                 "[{entry}] eq_low_cut_ramp_step stale after SR change"
             );
+            assert_eq!(
+                dsp.auto_makeup_ramp_step.to_bits(),
+                reference.auto_makeup_ramp_step.to_bits(),
+                "[{entry}] auto_makeup_ramp_step stale after SR change"
+            );
+            assert_eq!(
+                dsp.clipper_xfade_step.to_bits(),
+                reference.clipper_xfade_step.to_bits(),
+                "[{entry}] clipper_xfade_step stale after SR change"
+            );
 
             // Subsequent set_sample_rate(96000.0) + process_sample must produce identical coefficients
             dsp.set_sample_rate(96000.0);
@@ -9459,6 +9952,8 @@ mod tests {
             ("gm_off_slew_coeff", guard_dsp.gm_off_slew_coeff),
             ("bypass_step", guard_dsp.bypass_step),
             ("eq_low_cut_ramp_step", guard_dsp.eq_low_cut_ramp_step),
+            ("auto_makeup_ramp_step", guard_dsp.auto_makeup_ramp_step),
+            ("clipper_xfade_step", guard_dsp.clipper_xfade_step),
             ("eq_low_cut.b0", guard_dsp.eq_low_cut.coeffs.b0),
             ("eq_mid_cut.b0", guard_dsp.eq_mid_cut.coeffs.b0),
             ("eq_high_shelf.b0", guard_dsp.eq_high_shelf.coeffs.b0),
@@ -10415,6 +10910,8 @@ mod tests {
         }
 
         // 2. Verify cached ceiling_lin tracks dynamic changes and enforces 1.0e-4 minimum floor
+        // Reset between mode switches so the 10 ms clipper mode crossfade starts primed on HardClip.
+        dsp.reset();
         cfg.input_db = 0.0;
         cfg.clipper_mode = ClipperMode::HardClip;
         for &ceil_db in &[0.0_f32, -1.0, -3.0, -6.0, -100.0, -2.5] {
@@ -10444,6 +10941,7 @@ mod tests {
         let after_sr = dsp.process_sample(0.2, -0.2, &cfg);
         assert!((after_sr.out_l - 0.2 * db_to_lin(6.0)).abs() < 1.0e-6);
 
+        dsp.reset();
         dsp.set_sample_rate(44100.0);
         cfg.input_db = 0.0;
         cfg.clipper_mode = ClipperMode::HardClip;
@@ -10452,32 +10950,70 @@ mod tests {
         assert!((after_sr2.out_l - db_to_lin(-3.0)).abs() < 1.0e-6);
 
         // 4. Verify non-finite input_db / ceiling_db fall back cleanly and recover immediately
+        // Exercise both fixed-mode immediate cache recovery and single-instance cross-mode recovery.
+        let mut dsp_in_stress = StereoPunchDsp::new(48000.0);
+        let mut dsp_ceil_stress = StereoPunchDsp::new(48000.0);
+        let settle_48k = ((0.012 * 48000.0) as usize).max(1);
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             cfg.clipper_mode = ClipperMode::Bypass;
             cfg.input_db = bad;
-            let res_in = dsp.process_sample(0.25, -0.25, &cfg);
+            let res_in = dsp_in_stress.process_sample(0.25, -0.25, &cfg);
             assert!(res_in.out_l.is_finite() && (res_in.out_l - 0.25).abs() < 1.0e-6);
             assert!(res_in.out_r.is_finite() && (res_in.out_r + 0.25).abs() < 1.0e-6);
 
             cfg.input_db = 0.0;
             cfg.clipper_mode = ClipperMode::HardClip;
             cfg.ceiling_db = bad;
-            let res_ceil = dsp.process_sample(1.5, -1.5, &cfg);
+            let res_ceil = dsp_ceil_stress.process_sample(1.5, -1.5, &cfg);
             assert!(res_ceil.out_l.is_finite() && (res_ceil.out_l - 1.0).abs() < 1.0e-6);
             assert!(res_ceil.out_r.is_finite() && (res_ceil.out_r + 1.0).abs() < 1.0e-6);
+
+            // Single-instance stress switching between Bypass and HardClip with non-finite params
+            cfg.clipper_mode = ClipperMode::Bypass;
+            cfg.input_db = bad;
+            cfg.ceiling_db = 0.0;
+            let s_in = dsp.process_sample(0.25, -0.25, &cfg);
+            assert!(s_in.out_l.is_finite() && s_in.out_r.is_finite());
+
+            cfg.input_db = 0.0;
+            cfg.clipper_mode = ClipperMode::HardClip;
+            cfg.ceiling_db = bad;
+            let s_ceil = dsp.process_sample(1.5, -1.5, &cfg);
+            assert!(s_ceil.out_l.is_finite() && s_ceil.out_r.is_finite());
         }
 
-        // Recovery to valid finite targets after non-finite stress
+        // Recovery to valid finite targets after non-finite stress (fixed-mode immediate)
         cfg.clipper_mode = ClipperMode::Bypass;
         cfg.input_db = -6.0;
-        let rec_in = dsp.process_sample(0.4, -0.4, &cfg);
+        let rec_in = dsp_in_stress.process_sample(0.4, -0.4, &cfg);
         assert!((rec_in.out_l - 0.4 * db_to_lin(-6.0)).abs() < 1.0e-6);
 
         cfg.input_db = 0.0;
         cfg.clipper_mode = ClipperMode::HardClip;
         cfg.ceiling_db = -6.0;
-        let rec_ceil = dsp.process_sample(1.0, -1.0, &cfg);
+        let rec_ceil = dsp_ceil_stress.process_sample(1.0, -1.0, &cfg);
         assert!((rec_ceil.out_l - db_to_lin(-6.0)).abs() < 1.0e-6);
+
+        // Single-instance recovery across Bypass -> HardClip mode switches after 10 ms crossfade
+        cfg.clipper_mode = ClipperMode::Bypass;
+        cfg.input_db = -6.0;
+        cfg.ceiling_db = 0.0;
+        for _ in 0..settle_48k {
+            let r = dsp.process_sample(0.4, -0.4, &cfg);
+            assert!(r.out_l.is_finite() && r.out_r.is_finite());
+        }
+        let single_rec_in = dsp.process_sample(0.4, -0.4, &cfg);
+        assert!((single_rec_in.out_l - 0.4 * db_to_lin(-6.0)).abs() < 1.0e-6);
+
+        cfg.input_db = 0.0;
+        cfg.clipper_mode = ClipperMode::HardClip;
+        cfg.ceiling_db = -6.0;
+        for _ in 0..settle_48k {
+            let r = dsp.process_sample(1.0, -1.0, &cfg);
+            assert!(r.out_l.is_finite() && r.out_r.is_finite());
+        }
+        let single_rec_ceil = dsp.process_sample(1.0, -1.0, &cfg);
+        assert!((single_rec_ceil.out_l - db_to_lin(-6.0)).abs() < 1.0e-6);
     }
 
     #[test]
