@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 const SAFETY_CLAMP_LIMIT: f32 = 4.0;
 const DENORMAL_FLUSH_THRESHOLD: f32 = 1.0e-20;
+const DENORMAL_FLUSH_THRESHOLD_F64: f64 = 1.0e-20;
 const MIN_DETECTOR_PEAK: f32 = 1.0e-6;
 const MIN_FLOOR_DB: f32 = -60.0;
 const MAX_GR_METER_DB: f32 = 24.0;
@@ -159,11 +160,11 @@ impl ReleaseMode {
 
 #[derive(Clone, Copy, Debug)]
 struct BiquadCoeffs {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
     neutral: bool,
 }
 
@@ -180,14 +181,15 @@ impl Default for BiquadCoeffs {
     }
 }
 
-/// Stereo Direct Form II Transposed biquad with per-sample NaN/Inf and denormal protection.
+/// Stereo Direct Form II Transposed biquad in internal f64 precision (prevents f32
+/// roundoff noise and cutoff drift at low fc/fs) with per-sample NaN/Inf and denormal protection.
 #[derive(Clone, Debug, Default)]
 struct StereoBiquad {
     coeffs: BiquadCoeffs,
-    z1_l: f32,
-    z2_l: f32,
-    z1_r: f32,
-    z2_r: f32,
+    z1_l: f64,
+    z2_l: f64,
+    z1_r: f64,
+    z2_r: f64,
 }
 
 impl StereoBiquad {
@@ -204,25 +206,30 @@ impl StereoBiquad {
         self.z1_l == 0.0 && self.z2_l == 0.0 && self.z1_r == 0.0 && self.z2_r == 0.0
     }
 
-    /// Flushes a DF2T state pair (z1, z2) to exact (0.0, 0.0) only when both states fall
-    /// within DENORMAL_FLUSH_THRESHOLD (or either is non-finite). Flushing z2 independently
-    /// while z1 survives and |a1| > 1 (e.g. 10 kHz High Shelf at 96 kHz) removes restoring
-    /// feedback and creates a ~2e-20 limit cycle. Individual true subnormals (< f32::MIN_POSITIVE)
-    /// are still cleared so no subnormal float ever persists in either register.
+    /// Flushes a DF2T state pair (z1, z2) to exact (0.0, 0.0) when both states fall within
+    /// DENORMAL_FLUSH_THRESHOLD_F64, or when either state is non-finite or exceeds f32::MAX
+    /// (preventing a corrupted f64 state from sticking the f32 output at 0.0). Flushing z2
+    /// independently while z1 survives and |a1| > 1 (e.g. 10 kHz High Shelf at 96 kHz) removes
+    /// restoring feedback and creates a ~2e-20 limit cycle. Individual true f64 subnormals
+    /// (< f64::MIN_POSITIVE) are still cleared so no subnormal float ever persists.
     #[inline(always)]
-    fn flush_state_pair(z1: f32, z2: f32) -> (f32, f32) {
+    fn flush_state_pair(z1: f64, z2: f64) -> (f64, f64) {
+        const MAX_STATE: f64 = f32::MAX as f64;
         if !z1.is_finite()
             || !z2.is_finite()
-            || (z1.abs() <= DENORMAL_FLUSH_THRESHOLD && z2.abs() <= DENORMAL_FLUSH_THRESHOLD)
+            || z1.abs() > MAX_STATE
+            || z2.abs() > MAX_STATE
+            || (z1.abs() <= DENORMAL_FLUSH_THRESHOLD_F64
+                && z2.abs() <= DENORMAL_FLUSH_THRESHOLD_F64)
         {
             (0.0, 0.0)
         } else {
-            let clean_z1 = if z1.abs() >= f32::MIN_POSITIVE {
+            let clean_z1 = if z1.abs() >= f64::MIN_POSITIVE {
                 z1
             } else {
                 0.0
             };
-            let clean_z2 = if z2.abs() >= f32::MIN_POSITIVE {
+            let clean_z2 = if z2.abs() >= f64::MIN_POSITIVE {
                 z2
             } else {
                 0.0
@@ -232,16 +239,21 @@ impl StereoBiquad {
     }
 
     #[inline(always)]
-    fn process_channel(x: f32, coeffs: &BiquadCoeffs, z1: &mut f32, z2: &mut f32) -> f32 {
-        let clean_x = if x.is_finite() { x } else { 0.0 };
+    fn process_channel(x: f32, coeffs: &BiquadCoeffs, z1: &mut f64, z2: &mut f64) -> f32 {
+        const MAX_OUT: f64 = f32::MAX as f64;
+        let clean_x = if x.is_finite() { x as f64 } else { 0.0 };
         let raw_y = coeffs.b0 * clean_x + *z1;
-        let y = if raw_y.is_finite() { raw_y } else { 0.0 };
-        let next_z1 = coeffs.b1 * clean_x - coeffs.a1 * y + *z2;
-        let next_z2 = coeffs.b2 * clean_x - coeffs.a2 * y;
+        if !raw_y.is_finite() || raw_y.abs() > MAX_OUT {
+            *z1 = 0.0;
+            *z2 = 0.0;
+            return 0.0;
+        }
+        let next_z1 = coeffs.b1 * clean_x - coeffs.a1 * raw_y + *z2;
+        let next_z2 = coeffs.b2 * clean_x - coeffs.a2 * raw_y;
         let (clean_z1, clean_z2) = Self::flush_state_pair(next_z1, next_z2);
         *z1 = clean_z1;
         *z2 = clean_z2;
-        y
+        flush_denormal(raw_y as f32)
     }
 
     /// Decoupled unity-gain ring-out when b0 = 1, b1 = a1, b2 = a2:
@@ -249,17 +261,22 @@ impl StereoBiquad {
     /// Lets DF2T transient state decay smoothly along the filter's damped poles without
     /// injecting input roundoff noise, converging to exact 0.0 state.
     #[inline(always)]
-    fn process_neutral_channel(x: f32, coeffs: &BiquadCoeffs, z1: &mut f32, z2: &mut f32) -> f32 {
-        let clean_x = if x.is_finite() { x } else { 0.0 };
+    fn process_neutral_channel(x: f32, coeffs: &BiquadCoeffs, z1: &mut f64, z2: &mut f64) -> f32 {
+        const MAX_OUT: f64 = f32::MAX as f64;
+        let clean_x = if x.is_finite() { x as f64 } else { 0.0 };
         let raw_y = clean_x + *z1;
-        let y = if raw_y.is_finite() { raw_y } else { 0.0 };
+        if !raw_y.is_finite() || raw_y.abs() > MAX_OUT {
+            *z1 = 0.0;
+            *z2 = 0.0;
+            return 0.0;
+        }
         let cur_z1 = *z1;
         let next_z1 = -coeffs.a1 * cur_z1 + *z2;
         let next_z2 = -coeffs.a2 * cur_z1;
         let (clean_z1, clean_z2) = Self::flush_state_pair(next_z1, next_z2);
         *z1 = clean_z1;
         *z2 = clean_z2;
-        y
+        flush_denormal(raw_y as f32)
     }
 
     #[inline(always)]
@@ -713,12 +730,12 @@ impl StereoPunchDsp {
 
     #[inline(always)]
     fn normalize_biquad_coeffs(
-        b0: f32,
-        b1: f32,
-        b2: f32,
-        a0: f32,
-        a1: f32,
-        a2: f32,
+        b0: f64,
+        b1: f64,
+        b2: f64,
+        a0: f64,
+        a1: f64,
+        a2: f64,
     ) -> BiquadCoeffs {
         if !a0.is_finite() || a0.abs() < 1.0e-12 {
             return BiquadCoeffs::default();
@@ -740,11 +757,12 @@ impl StereoPunchDsp {
         if low_cut_hz <= 20.5 {
             return BiquadCoeffs::default();
         }
-        let fc = low_cut_hz.min(0.45 * sample_rate);
-        let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate;
+        let sr = sample_rate as f64;
+        let fc = (low_cut_hz as f64).min(0.45 * sr);
+        let w0 = 2.0 * std::f64::consts::PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
         let alpha = sin_w0 / (2.0 * q);
         let one_plus_cos = 1.0 + cos_w0;
         Self::normalize_biquad_coeffs(
@@ -760,9 +778,10 @@ impl StereoPunchDsp {
     /// Peaking EQ cut centered at 500 Hz (Q = 1.0); continuous unity ring-out when |gain| < 1e-3 dB.
     #[inline(always)]
     fn calc_mid_cut_coeffs(sample_rate: f32, mid_cut_db: f32) -> BiquadCoeffs {
-        let fc = 500.0_f32.min(0.45 * sample_rate);
-        let q = 1.0_f32;
-        let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate;
+        let sr = sample_rate as f64;
+        let fc = 500.0_f64.min(0.45 * sr);
+        let q = 1.0_f64;
+        let w0 = 2.0 * std::f64::consts::PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
         let alpha = sin_w0 / (2.0 * q);
@@ -783,7 +802,7 @@ impl StereoPunchDsp {
                 neutral: true,
             };
         }
-        let a = 10.0_f32.powf(mid_cut_db * 0.025);
+        let a = 10.0_f64.powf((mid_cut_db as f64) * 0.025);
         Self::normalize_biquad_coeffs(
             1.0 + alpha * a,
             -2.0 * cos_w0,
@@ -797,14 +816,15 @@ impl StereoPunchDsp {
     /// 2nd-order High-Shelf filter centered at 10 kHz (S = 1.0); continuous unity ring-out when |gain| < 1e-3 dB.
     #[inline(always)]
     fn calc_high_shelf_coeffs(sample_rate: f32, high_shelf_db: f32) -> BiquadCoeffs {
-        let fc = 10000.0_f32.min(0.45 * sample_rate);
-        let s = 1.0_f32;
-        let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate;
+        let sr = sample_rate as f64;
+        let fc = 10000.0_f64.min(0.45 * sr);
+        let s = 1.0_f64;
+        let w0 = 2.0 * std::f64::consts::PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
         if high_shelf_db.abs() < 1.0e-3 {
             // Exact RBJ High-Shelf denominator at A = 1.0 (S = 1.0 => slope_term = 2.0).
-            let alpha = 0.5 * sin_w0 * std::f32::consts::SQRT_2;
+            let alpha = 0.5 * sin_w0 * std::f64::consts::SQRT_2;
             let two_alpha = 2.0 * alpha;
             let a0 = 2.0 + two_alpha;
             if !a0.is_finite() || a0.abs() < 1.0e-12 {
@@ -822,7 +842,7 @@ impl StereoPunchDsp {
                 neutral: true,
             };
         }
-        let a = 10.0_f32.powf(high_shelf_db * 0.025);
+        let a = 10.0_f64.powf((high_shelf_db as f64) * 0.025);
         let slope_term = ((a + 1.0 / a) * (1.0 / s - 1.0) + 2.0).max(0.0);
         let alpha = 0.5 * sin_w0 * slope_term.sqrt();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
@@ -5552,6 +5572,170 @@ mod tests {
     }
 
     #[test]
+    fn test_eq_f64_precision_snr_and_cutoff_at_high_sample_rates() {
+        let base_cfg = DspConfig {
+            ratio: 1.0,
+            auto_makeup: false,
+            clipper_mode: ClipperMode::Bypass,
+            mix_pct: 100.0,
+            ..DspConfig::default()
+        };
+
+        let biquad_mag_sq = |c: &BiquadCoeffs, freq_hz: f64, sr: f64| -> f64 {
+            let w = 2.0 * std::f64::consts::PI * freq_hz / sr;
+            let cos_w = w.cos();
+            let sin_w = w.sin();
+            let cos_2w = (2.0 * w).cos();
+            let sin_2w = (2.0 * w).sin();
+            let num_re = c.b0 + c.b1 * cos_w + c.b2 * cos_2w;
+            let num_im = -(c.b1 * sin_w + c.b2 * sin_2w);
+            let den_re = 1.0 + c.a1 * cos_w + c.a2 * cos_2w;
+            let den_im = -(c.a1 * sin_w + c.a2 * sin_2w);
+            (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im)
+        };
+
+        // 1. SNR >= 120 dB on a 1 kHz tone at -20 dBFS across 48 / 96 / 192 kHz
+        // (Previously fell to 72.8 dB @ 48 kHz and 54.6 dB @ 192 kHz for 21 Hz Low Cut in f32.)
+        let snr_cases: [(&str, DspConfig); 4] = [
+            (
+                "low_cut_21hz",
+                DspConfig {
+                    eq_low_cut_hz: 21.0,
+                    ..base_cfg
+                },
+            ),
+            (
+                "low_cut_40hz",
+                DspConfig {
+                    eq_low_cut_hz: 40.0,
+                    ..base_cfg
+                },
+            ),
+            (
+                "mid_cut_neg12db",
+                DspConfig {
+                    eq_mid_cut_db: -12.0,
+                    ..base_cfg
+                },
+            ),
+            (
+                "high_shelf_pos12db",
+                DspConfig {
+                    eq_high_shelf_db: 12.0,
+                    ..base_cfg
+                },
+            ),
+        ];
+
+        for &sr in &[48000.0_f32, 96000.0, 192000.0] {
+            let sr_f64 = sr as f64;
+            let w = 2.0 * std::f64::consts::PI * 1000.0 / sr_f64;
+            let amp = 0.1_f64; // -20 dBFS
+            let warmup = (0.5 * sr_f64) as usize;
+            let meas = (0.1 * sr_f64) as usize; // Exact 100 periods of 1 kHz
+
+            for (label, cfg) in &snr_cases {
+                let mut dsp = StereoPunchDsp::new(sr);
+                for n in 0..warmup {
+                    let s = (amp * (w * (n as f64)).sin()) as f32;
+                    dsp.process_sample(s, -s, cfg);
+                }
+
+                let mut captured = Vec::with_capacity(meas);
+                let mut sum_cos_l = 0.0_f64;
+                let mut sum_sin_l = 0.0_f64;
+                let mut sum_cos_r = 0.0_f64;
+                let mut sum_sin_r = 0.0_f64;
+                for k in 0..meas {
+                    let idx = warmup + k;
+                    let theta = w * (idx as f64);
+                    let s = (amp * theta.sin()) as f32;
+                    let out = dsp.process_sample(s, -s, cfg);
+                    let yl = out.out_l as f64;
+                    let yr = out.out_r as f64;
+                    captured.push((theta, yl, yr));
+                    let ct = theta.cos();
+                    let st = theta.sin();
+                    sum_cos_l += yl * ct;
+                    sum_sin_l += yl * st;
+                    sum_cos_r += yr * ct;
+                    sum_sin_r += yr * st;
+                }
+
+                let scale = 2.0 / (meas as f64);
+                let c_cos_l = sum_cos_l * scale;
+                let c_sin_l = sum_sin_l * scale;
+                let p_sig_l = 0.5 * (c_cos_l * c_cos_l + c_sin_l * c_sin_l);
+                let c_cos_r = sum_cos_r * scale;
+                let c_sin_r = sum_sin_r * scale;
+                let p_sig_r = 0.5 * (c_cos_r * c_cos_r + c_sin_r * c_sin_r);
+
+                let mut err_sq_l = 0.0_f64;
+                let mut err_sq_r = 0.0_f64;
+                for &(theta, yl, yr) in &captured {
+                    let ct = theta.cos();
+                    let st = theta.sin();
+                    let err_l = yl - (c_cos_l * ct + c_sin_l * st);
+                    let err_r = yr - (c_cos_r * ct + c_sin_r * st);
+                    err_sq_l += err_l * err_l;
+                    err_sq_r += err_r * err_r;
+                }
+                let p_noise_l = (err_sq_l / (meas as f64)).max(1.0e-30);
+                let p_noise_r = (err_sq_r / (meas as f64)).max(1.0e-30);
+                let snr_l_db = 10.0 * (p_sig_l / p_noise_l).log10();
+                let snr_r_db = 10.0 * (p_sig_r / p_noise_r).log10();
+                assert!(
+                    snr_l_db >= 120.0 && snr_r_db >= 120.0,
+                    "sr={sr} {label}: expected stereo SNR >= 120.0 dB, got L={snr_l_db:.2} dB R={snr_r_db:.2} dB"
+                );
+            }
+        }
+
+        // 2. Low Cut -3 dB cutoff accuracy within +/-0.5% across 44.1 to 192 kHz
+        for &sr in &[44100.0_f32, 48000.0, 96000.0, 192000.0] {
+            let sr_f64 = sr as f64;
+            for &fc in &[21.0_f32, 40.0, 80.0, 160.0] {
+                let c = StereoPunchDsp::calc_low_cut_coeffs(sr, fc);
+                let fc_f64 = fc as f64;
+                let mag_lo = biquad_mag_sq(&c, fc_f64 * 0.995, sr_f64);
+                let mag_nom = biquad_mag_sq(&c, fc_f64, sr_f64);
+                let mag_hi = biquad_mag_sq(&c, fc_f64 * 1.005, sr_f64);
+                assert!(
+                    mag_lo < 0.5 && mag_hi > 0.5,
+                    "sr={sr} fc={fc} Hz: -3 dB cutoff drifted beyond +/-0.5% (|H(-0.5%)|^2={mag_lo:.6}, |H(+0.5%)|^2={mag_hi:.6})"
+                );
+                let db_nom = 10.0 * mag_nom.log10();
+                assert!(
+                    (db_nom - (-3.0103)).abs() < 0.05,
+                    "sr={sr} fc={fc} Hz: expected -3.01 dB at nominal cutoff, got {db_nom:.4} dB"
+                );
+            }
+        }
+
+        // 3. End-to-end time-domain verification at 192 kHz for 40 Hz Low Cut:
+        // -3.01 dB at 40 Hz and -12.30 dB at 20 Hz (was -10.8 dB in f32).
+        let cfg_40 = DspConfig {
+            eq_low_cut_hz: 40.0,
+            ..base_cfg
+        };
+        let (base_40, _) = measure_steady_sine_rms(192000.0, &base_cfg, 40.0, 0.5, 0.5);
+        let (cut_40, _) = measure_steady_sine_rms(192000.0, &cfg_40, 40.0, 0.5, 0.5);
+        let gain_40_db = 20.0 * (cut_40 / base_40).log10();
+        assert!(
+            (gain_40_db - (-3.01)).abs() < 0.15,
+            "192 kHz Low Cut 40 Hz: expected -3.01 +/- 0.15 dB @ 40 Hz, got {gain_40_db:.3} dB"
+        );
+
+        let (base_20, _) = measure_steady_sine_rms(192000.0, &base_cfg, 20.0, 0.5, 0.6);
+        let (cut_20, _) = measure_steady_sine_rms(192000.0, &cfg_40, 20.0, 0.5, 0.6);
+        let gain_20_db = 20.0 * (cut_20 / base_20).log10();
+        assert!(
+            (gain_20_db - (-12.30)).abs() < 0.15,
+            "192 kHz Low Cut 40 Hz: expected -12.30 +/- 0.15 dB @ 20 Hz, got {gain_20_db:.3} dB"
+        );
+    }
+
+    #[test]
     fn test_eq_low_cut_sub_attenuation() {
         let base_cfg = DspConfig {
             ratio: 1.0,
@@ -9954,11 +10138,26 @@ mod tests {
             ("eq_low_cut_ramp_step", guard_dsp.eq_low_cut_ramp_step),
             ("auto_makeup_ramp_step", guard_dsp.auto_makeup_ramp_step),
             ("clipper_xfade_step", guard_dsp.clipper_xfade_step),
-            ("eq_low_cut.b0", guard_dsp.eq_low_cut.coeffs.b0),
-            ("eq_mid_cut.b0", guard_dsp.eq_mid_cut.coeffs.b0),
-            ("eq_high_shelf.b0", guard_dsp.eq_high_shelf.coeffs.b0),
         ] {
             assert!(val.is_finite(), "Non-finite coefficient {name}: {val}");
+        }
+        for (band, coeffs) in [
+            ("eq_low_cut", &guard_dsp.eq_low_cut.coeffs),
+            ("eq_mid_cut", &guard_dsp.eq_mid_cut.coeffs),
+            ("eq_high_shelf", &guard_dsp.eq_high_shelf.coeffs),
+        ] {
+            for (field, val) in [
+                ("b0", coeffs.b0),
+                ("b1", coeffs.b1),
+                ("b2", coeffs.b2),
+                ("a1", coeffs.a1),
+                ("a2", coeffs.a2),
+            ] {
+                assert!(
+                    val.is_finite(),
+                    "Non-finite f64 biquad coefficient {band}.{field}: {val}"
+                );
+            }
         }
         let out = guard_dsp.process_sample(0.4, -0.4, &cfg);
         assert!(out.out_l.is_finite() && out.out_r.is_finite());
@@ -11044,7 +11243,7 @@ mod tests {
         );
         assert_eq!(flush_non_negative_denormal(1.0e-10), 1.0e-10);
 
-        // 2. StereoBiquad states flush uniformly via flush_denormal with zero subnormals
+        // 2. StereoBiquad internal f64 states flush uniformly via flush_state_pair with zero subnormals
         let mut shelf_biquad = StereoBiquad::default();
         shelf_biquad.coeffs = StereoPunchDsp::calc_high_shelf_coeffs(48000.0, 6.0);
         let _ = shelf_biquad.process_sample(0.8, -0.7);
@@ -11053,24 +11252,57 @@ mod tests {
             assert!(l == 0.0 || l.is_normal());
             assert!(r == 0.0 || r.is_normal());
         }
-        assert_eq!(shelf_biquad.z1_l.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(shelf_biquad.z2_l.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(shelf_biquad.z1_r.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(shelf_biquad.z2_r.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(shelf_biquad.z1_l.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(shelf_biquad.z2_l.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(shelf_biquad.z1_r.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(shelf_biquad.z2_r.to_bits(), 0.0_f64.to_bits());
 
-        // Seeded subnormal / threshold / non-finite states on low-cut biquad flush immediately
+        // Seeded subnormal / threshold / non-finite f64 states on low-cut biquad flush immediately
+        let subnormal_f64 = f64::MIN_POSITIVE * 0.25;
+        assert!(subnormal_f64 > 0.0 && !subnormal_f64.is_normal());
         let mut hpf_biquad = StereoBiquad::default();
         hpf_biquad.coeffs = StereoPunchDsp::calc_low_cut_coeffs(48000.0, 120.0);
-        hpf_biquad.z1_l = subnormal;
-        hpf_biquad.z2_l = -DENORMAL_FLUSH_THRESHOLD * 0.5;
-        hpf_biquad.z1_r = f32::NAN;
-        hpf_biquad.z2_r = f32::INFINITY;
+        hpf_biquad.z1_l = subnormal_f64;
+        hpf_biquad.z2_l = -DENORMAL_FLUSH_THRESHOLD_F64 * 0.5;
+        hpf_biquad.z1_r = f64::NAN;
+        hpf_biquad.z2_r = f64::INFINITY;
         let (hl, hr) = hpf_biquad.process_sample(0.0, 0.0);
         assert!(hl.is_finite() && hr.is_finite());
-        assert_eq!(hpf_biquad.z1_l.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(hpf_biquad.z2_l.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(hpf_biquad.z1_r.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(hpf_biquad.z2_r.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(hpf_biquad.z1_l.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(hpf_biquad.z2_l.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(hpf_biquad.z1_r.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(hpf_biquad.z2_r.to_bits(), 0.0_f64.to_bits());
+
+        // Both f32-subnormal (1e-40) and below-threshold (5e-25, between f32::MIN_POSITIVE and
+        // DENORMAL_FLUSH_THRESHOLD) f64 outputs must flush uniformly to exact 0.0 f32.
+        for &tiny_f64 in &[1.0e-40_f64, 5.0e-25_f64, -5.0e-25_f64] {
+            hpf_biquad.z1_l = tiny_f64;
+            hpf_biquad.z2_l = 1.0e-18_f64;
+            let (flushed_l, _) = hpf_biquad.process_sample(0.0, 0.0);
+            assert_eq!(
+                flushed_l.to_bits(),
+                0.0_f32.to_bits(),
+                "Expected f64 state {tiny_f64:e} to flush output to exact 0.0 f32"
+            );
+        }
+
+        // Corrupted f64 state exceeding f32::MAX (finite in f64, infinite in f32) must reset
+        // immediately so the filter recovers cleanly instead of staying muted.
+        hpf_biquad.z1_l = 1.0e39_f64;
+        hpf_biquad.z2_l = -1.0e39_f64;
+        hpf_biquad.z1_r = -1.0e39_f64;
+        hpf_biquad.z2_r = 1.0e39_f64;
+        let (ov_l, ov_r) = hpf_biquad.process_sample(0.25, -0.25);
+        assert_eq!(ov_l.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(ov_r.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(hpf_biquad.z1_l.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(hpf_biquad.z2_l.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(hpf_biquad.z1_r.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(hpf_biquad.z2_r.to_bits(), 0.0_f64.to_bits());
+        // Next sample must produce normal bounded filtered audio (not stuck muted)
+        let (rec_l, rec_r) = hpf_biquad.process_sample(0.5, -0.5);
+        assert!(rec_l.is_finite() && rec_l.abs() > 0.4 && rec_l.abs() <= 0.5);
+        assert!(rec_r.is_finite() && rec_r.abs() > 0.4 && rec_r.abs() <= 0.5);
 
         // 3. StereoPunchDsp internal states enforce non-negative & uniform denormal flushing
         let mut dsp = StereoPunchDsp::new(48000.0);
