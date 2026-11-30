@@ -28,6 +28,7 @@ const GAIN_MATCH_NOISE_FLOOR_POWER: f32 = 1.0e-6;
 const GAIN_MATCH_MIN_DB: f32 = -24.0;
 const GAIN_MATCH_MAX_DB: f32 = 24.0;
 const BYPASS_RAMP_MS: f32 = 10.0;
+const EQ_LOW_CUT_BYPASS_RAMP_MS: f32 = 15.0;
 const METER_PEAK_RELEASE_MS: f32 = 85.0;
 
 // ----------------------------------------------------------------------------
@@ -143,7 +144,7 @@ struct BiquadCoeffs {
     b2: f32,
     a1: f32,
     a2: f32,
-    bypass: bool,
+    neutral: bool,
 }
 
 impl Default for BiquadCoeffs {
@@ -154,7 +155,7 @@ impl Default for BiquadCoeffs {
             b2: 0.0,
             a1: 0.0,
             a2: 0.0,
-            bypass: true,
+            neutral: true,
         }
     }
 }
@@ -179,22 +180,79 @@ impl StereoBiquad {
     }
 
     #[inline(always)]
+    fn is_state_zero(&self) -> bool {
+        self.z1_l == 0.0 && self.z2_l == 0.0 && self.z1_r == 0.0 && self.z2_r == 0.0
+    }
+
+    /// Flushes a DF2T state pair (z1, z2) to exact (0.0, 0.0) only when both states fall
+    /// within DENORMAL_FLUSH_THRESHOLD (or either is non-finite). Flushing z2 independently
+    /// while z1 survives and |a1| > 1 (e.g. 10 kHz High Shelf at 96 kHz) removes restoring
+    /// feedback and creates a ~2e-20 limit cycle. Individual true subnormals (< f32::MIN_POSITIVE)
+    /// are still cleared so no subnormal float ever persists in either register.
+    #[inline(always)]
+    fn flush_state_pair(z1: f32, z2: f32) -> (f32, f32) {
+        if !z1.is_finite()
+            || !z2.is_finite()
+            || (z1.abs() <= DENORMAL_FLUSH_THRESHOLD && z2.abs() <= DENORMAL_FLUSH_THRESHOLD)
+        {
+            (0.0, 0.0)
+        } else {
+            let clean_z1 = if z1.abs() >= f32::MIN_POSITIVE {
+                z1
+            } else {
+                0.0
+            };
+            let clean_z2 = if z2.abs() >= f32::MIN_POSITIVE {
+                z2
+            } else {
+                0.0
+            };
+            (clean_z1, clean_z2)
+        }
+    }
+
+    #[inline(always)]
     fn process_channel(x: f32, coeffs: &BiquadCoeffs, z1: &mut f32, z2: &mut f32) -> f32 {
         let clean_x = if x.is_finite() { x } else { 0.0 };
         let raw_y = coeffs.b0 * clean_x + *z1;
         let y = if raw_y.is_finite() { raw_y } else { 0.0 };
         let next_z1 = coeffs.b1 * clean_x - coeffs.a1 * y + *z2;
         let next_z2 = coeffs.b2 * clean_x - coeffs.a2 * y;
-        *z1 = flush_denormal(next_z1);
-        *z2 = flush_denormal(next_z2);
+        let (clean_z1, clean_z2) = Self::flush_state_pair(next_z1, next_z2);
+        *z1 = clean_z1;
+        *z2 = clean_z2;
+        y
+    }
+
+    /// Decoupled unity-gain ring-out when b0 = 1, b1 = a1, b2 = a2:
+    /// y = x + z1, next_z1 = -a1 * z1 + z2, next_z2 = -a2 * z1.
+    /// Lets DF2T transient state decay smoothly along the filter's damped poles without
+    /// injecting input roundoff noise, converging to exact 0.0 state.
+    #[inline(always)]
+    fn process_neutral_channel(x: f32, coeffs: &BiquadCoeffs, z1: &mut f32, z2: &mut f32) -> f32 {
+        let clean_x = if x.is_finite() { x } else { 0.0 };
+        let raw_y = clean_x + *z1;
+        let y = if raw_y.is_finite() { raw_y } else { 0.0 };
+        let cur_z1 = *z1;
+        let next_z1 = -coeffs.a1 * cur_z1 + *z2;
+        let next_z2 = -coeffs.a2 * cur_z1;
+        let (clean_z1, clean_z2) = Self::flush_state_pair(next_z1, next_z2);
+        *z1 = clean_z1;
+        *z2 = clean_z2;
         y
     }
 
     #[inline(always)]
     fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
-        if self.coeffs.bypass {
-            self.reset();
-            return (in_l, in_r);
+        if self.coeffs.neutral {
+            if self.is_state_zero() {
+                return (in_l, in_r);
+            }
+            let out_l =
+                Self::process_neutral_channel(in_l, &self.coeffs, &mut self.z1_l, &mut self.z2_l);
+            let out_r =
+                Self::process_neutral_channel(in_r, &self.coeffs, &mut self.z1_r, &mut self.z2_r);
+            return (out_l, out_r);
         }
 
         let out_l = Self::process_channel(in_l, &self.coeffs, &mut self.z1_l, &mut self.z2_l);
@@ -281,6 +339,11 @@ pub struct StereoPunchDsp {
     cached_eq_low_cut_hz: f32,
     cached_eq_mid_cut_db: f32,
     cached_eq_high_shelf_db: f32,
+    eq_low_cut_wet: f32,
+    eq_low_cut_target_wet: f32,
+    eq_low_cut_ramp_step: f32,
+    eq_low_cut_primed: bool,
+    last_active_low_cut_hz: f32,
     cached_input_db: f32,
     cached_input_gain: f32,
     cached_ceiling_db: f32,
@@ -324,6 +387,11 @@ impl Default for StereoPunchDsp {
             cached_eq_low_cut_hz: -1.0,
             cached_eq_mid_cut_db: -999.0,
             cached_eq_high_shelf_db: -999.0,
+            eq_low_cut_wet: 0.0,
+            eq_low_cut_target_wet: 0.0,
+            eq_low_cut_ramp_step: 0.0,
+            eq_low_cut_primed: false,
+            last_active_low_cut_hz: 20.51,
             cached_input_db: 0.0,
             cached_input_gain: 1.0,
             cached_ceiling_db: 0.0,
@@ -346,6 +414,7 @@ impl Default for StereoPunchDsp {
         dsp.update_eq(48000.0, 20.0, 0.0, 0.0);
         dsp.update_gain_match_coeffs(48000.0);
         dsp.update_bypass_coeff(48000.0);
+        dsp.update_eq_ramp_coeff(48000.0);
         dsp
     }
 }
@@ -391,6 +460,13 @@ impl StereoPunchDsp {
     }
 
     #[inline(always)]
+    fn update_eq_ramp_coeff(&mut self, sample_rate: f32) {
+        let sr = self.sanitize_sample_rate(sample_rate);
+        let ramp_samples = (EQ_LOW_CUT_BYPASS_RAMP_MS * 0.001 * sr).max(1.0);
+        self.eq_low_cut_ramp_step = 1.0 / ramp_samples;
+    }
+
+    #[inline(always)]
     fn resolve_input_gain(&mut self, input_db: f32) -> f32 {
         let db = if input_db.is_finite() { input_db } else { 0.0 };
         if db != self.cached_input_db || !self.cached_input_gain.is_finite() {
@@ -433,6 +509,7 @@ impl StereoPunchDsp {
         self.auto_slow_gr_db = 0.0;
         self.update_gain_match_coeffs(sr);
         self.update_bypass_coeff(sr);
+        self.update_eq_ramp_coeff(sr);
     }
 
     #[inline(always)]
@@ -446,6 +523,8 @@ impl StereoPunchDsp {
         self.eq_low_cut.reset();
         self.eq_mid_cut.reset();
         self.eq_high_shelf.reset();
+        self.eq_low_cut_wet = 0.0;
+        self.eq_low_cut_primed = false;
     }
 
     #[inline(always)]
@@ -486,7 +565,9 @@ impl StereoPunchDsp {
             } else {
                 20.0
             };
-            let eq_lc = if self.cached_eq_low_cut_hz.is_finite() && self.cached_eq_low_cut_hz > 0.0 {
+            let eq_lc = if self.eq_low_cut_target_wet <= 0.0 {
+                20.0
+            } else if self.cached_eq_low_cut_hz.is_finite() && self.cached_eq_low_cut_hz > 0.0 {
                 self.cached_eq_low_cut_hz.clamp(20.0, 160.0)
             } else {
                 20.0
@@ -602,7 +683,7 @@ impl StereoPunchDsp {
             b2: b2 * inv_a0,
             a1: a1 * inv_a0,
             a2: a2 * inv_a0,
-            bypass: false,
+            neutral: false,
         }
     }
 
@@ -629,19 +710,33 @@ impl StereoPunchDsp {
         )
     }
 
-    /// Peaking EQ cut centered at 500 Hz (Q = 1.0), bypassed when |gain| < 1e-3 dB.
+    /// Peaking EQ cut centered at 500 Hz (Q = 1.0); continuous unity ring-out when |gain| < 1e-3 dB.
     #[inline(always)]
     fn calc_mid_cut_coeffs(sample_rate: f32, mid_cut_db: f32) -> BiquadCoeffs {
-        if mid_cut_db.abs() < 1.0e-3 {
-            return BiquadCoeffs::default();
-        }
         let fc = 500.0_f32.min(0.45 * sample_rate);
         let q = 1.0_f32;
-        let a = 10.0_f32.powf(mid_cut_db * 0.025);
         let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
         let alpha = sin_w0 / (2.0 * q);
+        if mid_cut_db.abs() < 1.0e-3 {
+            let a0 = 1.0 + alpha;
+            if !a0.is_finite() || a0.abs() < 1.0e-12 {
+                return BiquadCoeffs::default();
+            }
+            let inv_a0 = 1.0 / a0;
+            let a1 = (-2.0 * cos_w0) * inv_a0;
+            let a2 = (1.0 - alpha) * inv_a0;
+            return BiquadCoeffs {
+                b0: 1.0,
+                b1: a1,
+                b2: a2,
+                a1,
+                a2,
+                neutral: true,
+            };
+        }
+        let a = 10.0_f32.powf(mid_cut_db * 0.025);
         Self::normalize_biquad_coeffs(
             1.0 + alpha * a,
             -2.0 * cos_w0,
@@ -652,18 +747,35 @@ impl StereoPunchDsp {
         )
     }
 
-    /// 2nd-order High-Shelf filter centered at 10 kHz (S = 1.0), bypassed when |gain| < 1e-3 dB.
+    /// 2nd-order High-Shelf filter centered at 10 kHz (S = 1.0); continuous unity ring-out when |gain| < 1e-3 dB.
     #[inline(always)]
     fn calc_high_shelf_coeffs(sample_rate: f32, high_shelf_db: f32) -> BiquadCoeffs {
-        if high_shelf_db.abs() < 1.0e-3 {
-            return BiquadCoeffs::default();
-        }
         let fc = 10000.0_f32.min(0.45 * sample_rate);
         let s = 1.0_f32;
-        let a = 10.0_f32.powf(high_shelf_db * 0.025);
         let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
+        if high_shelf_db.abs() < 1.0e-3 {
+            // Exact RBJ High-Shelf denominator at A = 1.0 (S = 1.0 => slope_term = 2.0).
+            let alpha = 0.5 * sin_w0 * std::f32::consts::SQRT_2;
+            let two_alpha = 2.0 * alpha;
+            let a0 = 2.0 + two_alpha;
+            if !a0.is_finite() || a0.abs() < 1.0e-12 {
+                return BiquadCoeffs::default();
+            }
+            let inv_a0 = 1.0 / a0;
+            let a1 = (-4.0 * cos_w0) * inv_a0;
+            let a2 = (2.0 - two_alpha) * inv_a0;
+            return BiquadCoeffs {
+                b0: 1.0,
+                b1: a1,
+                b2: a2,
+                a1,
+                a2,
+                neutral: true,
+            };
+        }
+        let a = 10.0_f32.powf(high_shelf_db * 0.025);
         let slope_term = ((a + 1.0 / a) * (1.0 / s - 1.0) + 2.0).max(0.0);
         let alpha = 0.5 * sin_w0 * slope_term.sqrt();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
@@ -709,9 +821,24 @@ impl StereoPunchDsp {
             0.0
         };
 
-        if (lc_hz - self.cached_eq_low_cut_hz).abs() > 1.0e-4 {
-            self.cached_eq_low_cut_hz = lc_hz;
-            self.eq_low_cut.coeffs = Self::calc_low_cut_coeffs(sr, lc_hz);
+        let low_cut_active = lc_hz > 20.5;
+        self.eq_low_cut_target_wet = if low_cut_active { 1.0 } else { 0.0 };
+        if low_cut_active {
+            self.last_active_low_cut_hz = lc_hz;
+            if (lc_hz - self.cached_eq_low_cut_hz).abs() > 1.0e-4 {
+                self.cached_eq_low_cut_hz = lc_hz;
+                self.eq_low_cut.coeffs = Self::calc_low_cut_coeffs(sr, lc_hz);
+            }
+        } else if !self.eq_low_cut_primed || self.eq_low_cut_wet <= 0.0 {
+            if (lc_hz - self.cached_eq_low_cut_hz).abs() > 1.0e-4 {
+                self.cached_eq_low_cut_hz = lc_hz;
+                self.eq_low_cut.coeffs = BiquadCoeffs::default();
+            }
+        } else if self.cached_eq_low_cut_hz < 0.0 {
+            // Sample rate changed while Low Cut was fading out: retune the held cutoff.
+            let held_hz = self.last_active_low_cut_hz.clamp(20.51, 160.0);
+            self.cached_eq_low_cut_hz = held_hz;
+            self.eq_low_cut.coeffs = Self::calc_low_cut_coeffs(sr, held_hz);
         }
 
         if (mc_db - self.cached_eq_mid_cut_db).abs() > 1.0e-4 {
@@ -722,6 +849,41 @@ impl StereoPunchDsp {
         if (hs_db - self.cached_eq_high_shelf_db).abs() > 1.0e-4 {
             self.cached_eq_high_shelf_db = hs_db;
             self.eq_high_shelf.coeffs = Self::calc_high_shelf_coeffs(sr, hs_db);
+        }
+    }
+
+    /// Processes the Low Cut biquad with a linear dry/wet crossfade when crossing the 20.5 Hz
+    /// bypass threshold so returning to neutral never produces an audible click.
+    #[inline(always)]
+    fn process_low_cut(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        if !self.eq_low_cut_wet.is_finite() {
+            self.eq_low_cut_wet = self.eq_low_cut_target_wet;
+        }
+        if !self.eq_low_cut_primed {
+            self.eq_low_cut_wet = self.eq_low_cut_target_wet;
+            self.eq_low_cut_primed = true;
+        } else if self.eq_low_cut_wet < self.eq_low_cut_target_wet {
+            self.eq_low_cut_wet = (self.eq_low_cut_wet + self.eq_low_cut_ramp_step).min(1.0);
+        } else if self.eq_low_cut_wet > self.eq_low_cut_target_wet {
+            self.eq_low_cut_wet = (self.eq_low_cut_wet - self.eq_low_cut_ramp_step).max(0.0);
+        }
+
+        if self.eq_low_cut_target_wet <= 0.0 && self.eq_low_cut_wet <= 0.0 {
+            if !self.eq_low_cut.is_state_zero() || !self.eq_low_cut.coeffs.neutral {
+                self.eq_low_cut.reset();
+                self.eq_low_cut.coeffs = BiquadCoeffs::default();
+                self.cached_eq_low_cut_hz = 20.0;
+            }
+            return (in_l, in_r);
+        }
+
+        let (hp_l, hp_r) = self.eq_low_cut.process_sample(in_l, in_r);
+        if self.eq_low_cut_wet >= 1.0 {
+            (hp_l, hp_r)
+        } else {
+            let wet = self.eq_low_cut_wet;
+            let dry = 1.0 - wet;
+            (in_l * dry + hp_l * wet, in_r * dry + hp_r * wet)
         }
     }
 
@@ -869,7 +1031,7 @@ impl StereoPunchDsp {
         let comp_r = driven_r * comp_gain;
 
         // 5b. Drum Bus EQ (Low Cut -> 500Hz Cut -> High Shelf, immediately pre-clipper)
-        let (eq_l, eq_r) = self.eq_low_cut.process_sample(comp_l, comp_r);
+        let (eq_l, eq_r) = self.process_low_cut(comp_l, comp_r);
         let (eq_l, eq_r) = self.eq_mid_cut.process_sample(eq_l, eq_r);
         let (eq_l, eq_r) = self.eq_high_shelf.process_sample(eq_l, eq_r);
 
@@ -4545,7 +4707,7 @@ mod tests {
         }
 
         // Verify engaging EQ then returning to neutral (including 20.5 Hz threshold)
-        // resets biquad states and restores bit-exact transparency.
+        // settles cleanly to zero biquad states and restores bit-exact transparency.
         let active_cfg = DspConfig {
             eq_low_cut_hz: 120.0,
             eq_mid_cut_db: -9.0,
@@ -4560,12 +4722,350 @@ mod tests {
             eq_low_cut_hz: 20.5,
             ..neutral_cfg
         };
-        let out_after_reset = dsp.process_sample(0.42, -0.17, &boundary_neutral_cfg);
-        assert_eq!(out_after_reset.out_l.to_bits(), 0.42_f32.to_bits());
-        assert_eq!(out_after_reset.out_r.to_bits(), (-0.17_f32).to_bits());
+        // Allow Low Cut 15 ms crossfade and 500 Hz / 10 kHz unity ring-out (~30 ms) to settle.
+        for n in 0..2400 {
+            let t = (n as f32) / 48000.0;
+            let s_l = 0.4 * (2.0 * std::f32::consts::PI * 60.0 * t).sin();
+            let s_r = -0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
+            dsp.process_sample(s_l, s_r, &boundary_neutral_cfg);
+        }
+        let out_after_settle = dsp.process_sample(0.42, -0.17, &boundary_neutral_cfg);
+        assert_eq!(out_after_settle.out_l.to_bits(), 0.42_f32.to_bits());
+        assert_eq!(out_after_settle.out_r.to_bits(), (-0.17_f32).to_bits());
+        assert_eq!(dsp.eq_low_cut_wet, 0.0);
         assert_eq!(dsp.eq_low_cut.z1_l, 0.0);
+        assert_eq!(dsp.eq_low_cut.z2_l, 0.0);
+        assert_eq!(dsp.eq_low_cut.z1_r, 0.0);
+        assert_eq!(dsp.eq_low_cut.z2_r, 0.0);
+        assert_eq!(dsp.eq_mid_cut.z1_l, 0.0);
+        assert_eq!(dsp.eq_mid_cut.z2_l, 0.0);
         assert_eq!(dsp.eq_mid_cut.z1_r, 0.0);
+        assert_eq!(dsp.eq_mid_cut.z2_r, 0.0);
+        assert_eq!(dsp.eq_high_shelf.z1_l, 0.0);
         assert_eq!(dsp.eq_high_shelf.z2_l, 0.0);
+        assert_eq!(dsp.eq_high_shelf.z1_r, 0.0);
+        assert_eq!(dsp.eq_high_shelf.z2_r, 0.0);
+    }
+
+    #[test]
+    fn test_eq_return_to_neutral_no_clicks() {
+        let base_cfg = DspConfig {
+            ratio: 1.0,
+            auto_makeup: false,
+            clipper_mode: ClipperMode::Bypass,
+            mix_pct: 100.0,
+            ..DspConfig::default()
+        };
+
+        for &sr in &[44100.0_f32, 48000.0, 96000.0, 192000.0] {
+            let ramp_5ms = ((0.005 * sr).round() as usize).max(1);
+            let settle_samples = ((0.050 * sr).round() as usize).max(1);
+            let amp = 0.5_f32; // -6 dBFS peak
+
+            // Helper: run steady active tone, ramp or jump EQ to target, verify smooth step,
+            // tone-canceling 2nd-order notch residual, and exact zero-state neutral convergence.
+            let check_transition = |label: &str,
+                                    freq_hz: f32,
+                                    start_cfg: DspConfig,
+                                    end_cfg: DspConfig,
+                                    ramp_len: usize,
+                                    notch_limit_post_ramp: Option<f32>| {
+                let period_samples = (sr / freq_hz).round() as usize;
+                let w = 2.0 * std::f32::consts::PI * freq_hz / sr;
+                let two_cos_w = 2.0 * w.cos();
+                let max_dry_slope = amp * w;
+
+                for phase_idx in 0..8_usize {
+                    let warmup = ((0.100 * sr) as usize) + (period_samples * phase_idx) / 8;
+                    let mut dsp = StereoPunchDsp::new(sr);
+                    let mut prev_l = 0.0_f32;
+                    let mut prev_r = 0.0_f32;
+                    let mut prev2_l = 0.0_f32;
+                    let mut prev2_r = 0.0_f32;
+                    let mut steady_max_step = 0.0_f32;
+
+                    for n in 0..warmup {
+                        let s = amp * (w * (n as f32)).sin();
+                        let out = dsp.process_sample(s, -s, &start_cfg);
+                        if n > warmup / 2 {
+                            steady_max_step = steady_max_step
+                                .max((out.out_l - prev_l).abs())
+                                .max((out.out_r - prev_r).abs());
+                        }
+                        prev2_l = prev_l;
+                        prev2_r = prev_r;
+                        prev_l = out.out_l;
+                        prev_r = out.out_r;
+                    }
+
+                    let baseline_slope = max_dry_slope.max(steady_max_step);
+                    let limit = 1.5 * baseline_slope;
+                    let mut max_step = 0.0_f32;
+                    let mut max_notch_post_ramp = 0.0_f32;
+
+                    for k in 0..(ramp_len + settle_samples) {
+                        let idx = warmup + k;
+                        let s = amp * (w * (idx as f32)).sin();
+                        let alpha = if ramp_len == 0 {
+                            1.0_f32
+                        } else {
+                            (((k + 1) as f32) / (ramp_len as f32)).min(1.0)
+                        };
+                        let cfg = DspConfig {
+                            eq_low_cut_hz: start_cfg.eq_low_cut_hz
+                                + (end_cfg.eq_low_cut_hz - start_cfg.eq_low_cut_hz) * alpha,
+                            eq_mid_cut_db: start_cfg.eq_mid_cut_db
+                                + (end_cfg.eq_mid_cut_db - start_cfg.eq_mid_cut_db) * alpha,
+                            eq_high_shelf_db: start_cfg.eq_high_shelf_db
+                                + (end_cfg.eq_high_shelf_db - start_cfg.eq_high_shelf_db) * alpha,
+                            ..end_cfg
+                        };
+                        let out = dsp.process_sample(s, -s, &cfg);
+                        assert!(
+                            out.out_l.is_finite() && out.out_r.is_finite(),
+                            "sr={sr} {label} phase={phase_idx}: non-finite output"
+                        );
+                        for state in [
+                            dsp.eq_low_cut.z1_l,
+                            dsp.eq_low_cut.z2_l,
+                            dsp.eq_low_cut.z1_r,
+                            dsp.eq_low_cut.z2_r,
+                            dsp.eq_mid_cut.z1_l,
+                            dsp.eq_mid_cut.z2_l,
+                            dsp.eq_mid_cut.z1_r,
+                            dsp.eq_mid_cut.z2_r,
+                            dsp.eq_high_shelf.z1_l,
+                            dsp.eq_high_shelf.z2_l,
+                            dsp.eq_high_shelf.z1_r,
+                            dsp.eq_high_shelf.z2_r,
+                        ] {
+                            assert!(
+                                state == 0.0 || state.is_normal(),
+                                "sr={sr} {label} phase={phase_idx}: subnormal/non-finite EQ state {state:e}"
+                            );
+                        }
+                        max_step = max_step
+                            .max((out.out_l - prev_l).abs())
+                            .max((out.out_r - prev_r).abs());
+                        if k + 1 >= ramp_len {
+                            // 2nd-order resonant predictor: zero on a pure tone of frequency freq_hz,
+                            // spikes immediately on any click/reset step even at high frequencies
+                            // (including k = ramp_len - 1 where alpha first reaches 1.0).
+                            let res_l = (out.out_l - two_cos_w * prev_l + prev2_l).abs();
+                            let res_r = (out.out_r - two_cos_w * prev_r + prev2_r).abs();
+                            max_notch_post_ramp = max_notch_post_ramp.max(res_l).max(res_r);
+                        }
+                        prev2_l = prev_l;
+                        prev2_r = prev_r;
+                        prev_l = out.out_l;
+                        prev_r = out.out_r;
+                    }
+
+                    assert!(
+                        max_step <= limit,
+                        "sr={sr} {label} phase={phase_idx}: click step {max_step:.6} exceeded 1.5x baseline {limit:.6}"
+                    );
+                    if let Some(notch_limit) = notch_limit_post_ramp {
+                        assert!(
+                            max_notch_post_ramp <= notch_limit,
+                            "sr={sr} {label} phase={phase_idx}: post-ramp notch residual {max_notch_post_ramp:.6} exceeded {notch_limit:.6}"
+                        );
+                    }
+
+                    // Returning to full neutral must converge to exact zero state (no limit cycle)
+                    // and bit-exact passthrough on both silence and non-zero probes.
+                    if end_cfg.eq_low_cut_hz <= 20.5
+                        && end_cfg.eq_mid_cut_db.abs() < 1.0e-3
+                        && end_cfg.eq_high_shelf_db.abs() < 1.0e-3
+                    {
+                        assert!(
+                            dsp.eq_low_cut.is_state_zero(),
+                            "sr={sr} {label} phase={phase_idx}: eq_low_cut state not zero: {:?}",
+                            dsp.eq_low_cut
+                        );
+                        assert!(
+                            dsp.eq_mid_cut.is_state_zero(),
+                            "sr={sr} {label} phase={phase_idx}: eq_mid_cut state not zero: {:?}",
+                            dsp.eq_mid_cut
+                        );
+                        assert!(
+                            dsp.eq_high_shelf.is_state_zero(),
+                            "sr={sr} {label} phase={phase_idx}: eq_high_shelf state not zero: {:?}",
+                            dsp.eq_high_shelf
+                        );
+                        let zero_out = dsp.process_sample(0.0, 0.0, &end_cfg);
+                        assert_eq!(
+                            zero_out.out_l.to_bits(),
+                            0.0_f32.to_bits(),
+                            "sr={sr} {label} phase={phase_idx}: silence probe exposed residual L {:e}",
+                            zero_out.out_l
+                        );
+                        assert_eq!(
+                            zero_out.out_r.to_bits(),
+                            0.0_f32.to_bits(),
+                            "sr={sr} {label} phase={phase_idx}: silence probe exposed residual R {:e}",
+                            zero_out.out_r
+                        );
+                        let check_out = dsp.process_sample(0.3125, -0.1875, &end_cfg);
+                        assert_eq!(
+                            check_out.out_l.to_bits(),
+                            0.3125_f32.to_bits(),
+                            "sr={sr} {label}: did not settle to bit-exact L"
+                        );
+                        assert_eq!(
+                            check_out.out_r.to_bits(),
+                            (-0.1875_f32).to_bits(),
+                            "sr={sr} {label}: did not settle to bit-exact R"
+                        );
+                    }
+                }
+            };
+
+            // Low Cut return-to-neutral ramps (5 ms) and instant preset jumps
+            for start_hz in [160.0_f32, 80.0, 40.0, 21.0] {
+                let start_cfg = DspConfig {
+                    eq_low_cut_hz: start_hz,
+                    ..base_cfg
+                };
+                check_transition(
+                    "low_cut_ramp_to_20hz",
+                    60.0,
+                    start_cfg,
+                    base_cfg,
+                    ramp_5ms,
+                    None,
+                );
+            }
+            check_transition(
+                "low_cut_instant_160_to_20hz",
+                60.0,
+                DspConfig {
+                    eq_low_cut_hz: 160.0,
+                    ..base_cfg
+                },
+                base_cfg,
+                0,
+                None,
+            );
+            check_transition(
+                "low_cut_instant_20_to_160hz",
+                60.0,
+                base_cfg,
+                DspConfig {
+                    eq_low_cut_hz: 160.0,
+                    ..base_cfg
+                },
+                0,
+                None,
+            );
+
+            // 500Hz Cut return-to-neutral ramps at 60 Hz and 500 Hz
+            let mid_start = DspConfig {
+                eq_mid_cut_db: -6.0,
+                ..base_cfg
+            };
+            check_transition("mid_cut_60hz", 60.0, mid_start, base_cfg, ramp_5ms, None);
+            check_transition(
+                "mid_cut_500hz",
+                500.0,
+                mid_start,
+                base_cfg,
+                ramp_5ms,
+                Some(0.005),
+            );
+
+            // High Shelf return-to-neutral ramps (+12 dB, +6 dB, -6 dB):
+            // 10 kHz checked with 2nd-order sine-canceling notch residual (< 0.008, ~ -42 dBFS)
+            // because 1st-order slope at 10 kHz is too large to reveal small clicks.
+            for shelf_db in [12.0_f32, 6.0, -6.0] {
+                let shelf_start = DspConfig {
+                    eq_high_shelf_db: shelf_db,
+                    ..base_cfg
+                };
+                check_transition(
+                    "high_shelf_10khz",
+                    10000.0,
+                    shelf_start,
+                    base_cfg,
+                    ramp_5ms,
+                    Some(0.008),
+                );
+            }
+
+            // Verify Low Cut mid-fade reversal and re-engagement after full fade-out
+            let mut dsp = StereoPunchDsp::new(sr);
+            let lc_80 = DspConfig {
+                eq_low_cut_hz: 80.0,
+                ..base_cfg
+            };
+            let max_slope_60 = amp * 2.0 * std::f32::consts::PI * 60.0 / sr;
+            let mut prev = 0.0_f32;
+            let mut idx = 0_usize;
+            for _ in 0..((0.100 * sr) as usize) {
+                let s = amp * (2.0 * std::f32::consts::PI * 60.0 * (idx as f32) / sr).sin();
+                prev = dsp.process_sample(s, s, &lc_80).out_l;
+                idx += 1;
+            }
+            // Start fading out for 7 ms (mid-ramp), then reverse immediately back to 80 Hz
+            let mut reversal_max_step = 0.0_f32;
+            for _ in 0..((0.007 * sr) as usize) {
+                let s = amp * (2.0 * std::f32::consts::PI * 60.0 * (idx as f32) / sr).sin();
+                let out = dsp.process_sample(s, s, &base_cfg);
+                reversal_max_step = reversal_max_step.max((out.out_l - prev).abs());
+                prev = out.out_l;
+                idx += 1;
+            }
+            assert!(
+                dsp.eq_low_cut_wet > 0.1 && dsp.eq_low_cut_wet < 0.9,
+                "sr={sr}: expected mid-ramp eq_low_cut_wet, got {}",
+                dsp.eq_low_cut_wet
+            );
+            for _ in 0..settle_samples {
+                let s = amp * (2.0 * std::f32::consts::PI * 60.0 * (idx as f32) / sr).sin();
+                let out = dsp.process_sample(s, s, &lc_80);
+                reversal_max_step = reversal_max_step.max((out.out_l - prev).abs());
+                prev = out.out_l;
+                idx += 1;
+            }
+            assert!(
+                reversal_max_step <= 1.5 * max_slope_60,
+                "sr={sr}: mid-ramp reversal step {reversal_max_step:.6} exceeded limit"
+            );
+            assert_eq!(dsp.eq_low_cut_wet, 1.0);
+
+            // Full fade-out to neutral followed by re-engaging the exact same 80 Hz cutoff
+            // must recompute active HPF coeffs (cache coherence check).
+            for _ in 0..settle_samples {
+                let s = amp * (2.0 * std::f32::consts::PI * 60.0 * (idx as f32) / sr).sin();
+                dsp.process_sample(s, s, &base_cfg);
+                idx += 1;
+            }
+            assert_eq!(dsp.eq_low_cut_wet, 0.0);
+            assert!(dsp.eq_low_cut.coeffs.neutral);
+            for _ in 0..((0.150 * sr) as usize) {
+                let s = amp * (2.0 * std::f32::consts::PI * 60.0 * (idx as f32) / sr).sin();
+                dsp.process_sample(s, s, &lc_80);
+                idx += 1;
+            }
+            assert!(!dsp.eq_low_cut.coeffs.neutral);
+            assert_eq!(dsp.eq_low_cut_wet, 1.0);
+            // Measure attenuated RMS of 40 Hz with re-engaged 80 Hz Low Cut (~ -12 dB)
+            let mut sum_sq = 0.0_f64;
+            let meas = (0.100 * sr) as usize;
+            for k in 0..(2 * meas) {
+                let s = amp * (2.0 * std::f32::consts::PI * 40.0 * (k as f32) / sr).sin();
+                let out = dsp.process_sample(s, s, &lc_80);
+                if k >= meas {
+                    sum_sq += (out.out_l as f64) * (out.out_l as f64);
+                }
+            }
+            let rms = (sum_sq / (meas as f64)).sqrt() as f32;
+            let att_db = 20.0 * (rms / (amp / std::f32::consts::SQRT_2)).log10();
+            assert!(
+                att_db < -10.0 && att_db > -15.0,
+                "sr={sr}: re-engaged 80 Hz Low Cut expected ~ -12 dB @ 40 Hz, got {att_db:.2} dB"
+            );
+        }
     }
 
     #[test]
@@ -8896,6 +9396,11 @@ mod tests {
                 reference.bypass_step.to_bits(),
                 "[{entry}] bypass_step stale after SR change"
             );
+            assert_eq!(
+                dsp.eq_low_cut_ramp_step.to_bits(),
+                reference.eq_low_cut_ramp_step.to_bits(),
+                "[{entry}] eq_low_cut_ramp_step stale after SR change"
+            );
 
             // Subsequent set_sample_rate(96000.0) + process_sample must produce identical coefficients
             dsp.set_sample_rate(96000.0);
@@ -8953,6 +9458,7 @@ mod tests {
             ("gm_slew_coeff", guard_dsp.gm_slew_coeff),
             ("gm_off_slew_coeff", guard_dsp.gm_off_slew_coeff),
             ("bypass_step", guard_dsp.bypass_step),
+            ("eq_low_cut_ramp_step", guard_dsp.eq_low_cut_ramp_step),
             ("eq_low_cut.b0", guard_dsp.eq_low_cut.coeffs.b0),
             ("eq_mid_cut.b0", guard_dsp.eq_mid_cut.coeffs.b0),
             ("eq_high_shelf.b0", guard_dsp.eq_high_shelf.coeffs.b0),
