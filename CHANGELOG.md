@@ -3,6 +3,12 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 
 ## [Unreleased]
+### Ajouté
+- **Suréchantillonnage FIR à phase linéaire du clipper de sortie (`010-clipper-oversampling`, D4) :**
+  - Ajout du paramètre DAW rétrocompatible `oversampling` (`1x` Off par défaut, `2x`, `4x`) exposé en VST3/CLAP, sanitisé dans `sanitize_plugin_state()` (`18` paramètres au total, repli sûr vers `1x` pour les sessions et presets existants) et contrôlable en ASCII pur dans la section `2. OUTPUT CLIPPER & PARALLEL MIX` (`Oversampling:` `[1x]` `[2x]` `[4x]` et `Latency: 0/31/39 spl`, sans modifier la taille de fenêtre `900x650`).
+  - Implémentation dans `StereoPunchDsp` (`src/lib.rs`) d'une cascade FIR demi-bande polyphase à phase linéaire en `f64` sans allocation (`HalfBand2xChannel`, `StereoClipperOversampler`, étages `M1 = 16` / `M2 = 8` fenêtrés Kaiser et registre d'alignement `2x`, latences entières exactes `0` / `31` / `39` échantillons) réduisant fortement le repliement spectral (`7 kHz @ +6 dB` à `48 kHz` : Hard Clip `−24,7 → −36,9 (2x) → −49,3 dB (4x)`, Soft Clip `−27,3 → −44,6 (2x) → −79,1 dB (4x)`), avec détection des crêtes inter-échantillons sur `[CLIP]`.
+  - Alignement temporel exact du chemin sec par ligne à retard fixe `StereoDelayLine<64>` maintenue en continu pour `Mix Dry/Wet` (planéité `±0,2 dB` à `50 %`, bit-exact à `0 %`), `Gain Match` et `Bypass` global (avec préchauffage FIR de `L` échantillons au retour de bypass sans clic, préchauffage à chaud depuis l'historique pré-clipper `StereoDelayLine<128>` lors d'un changement de facteur en lecture sans trou de silence, et latence constante sur `Clipper Mode`), et déclaration PDC automatique aux hôtes VST3 (`get_latency_samples` / `kLatencyChanged`) et CLAP (`clap.latency`).
+
 ### Modifié
 - **Durcissement et nettoyage des proxys FFI CLAP/VST3 :**
   - Documentation systématique des invariants `// SAFETY:` sur `mod clap` et `mod vst3`, activation de `#![warn(clippy::undocumented_unsafe_blocks)]` sur les deux modules (et de `#![warn(unsafe_op_in_unsafe_fn)]` sur `mod clap` et les implémentations `Factory` VST3), exécution de `cargo clippy --workspace --lib --bins -- -D warnings` en CI (`.github/workflows/build.yml`), et suppression des `unsafe impl Send`/`Sync` superflus sur `Vst3GainReductionProxy`.

@@ -33,6 +33,49 @@ const EQ_LOW_CUT_BYPASS_RAMP_MS: f32 = 15.0;
 const AUTO_MAKEUP_RAMP_MS: f32 = 15.0;
 const CLIPPER_XFADE_MS: f32 = 10.0;
 const METER_PEAK_RELEASE_MS: f32 = 85.0;
+const OS_STAGE1_HALF_TAPS: usize = 16;
+const OS_STAGE1_EVEN_N: usize = 32;
+const OS_STAGE2_HALF_TAPS: usize = 8;
+const OS_STAGE2_EVEN_N: usize = 16;
+const OS_LATENCY_2X: u32 = (2 * OS_STAGE1_HALF_TAPS - 1) as u32;
+const OS_LATENCY_4X: u32 = (2 * OS_STAGE1_HALF_TAPS + OS_STAGE2_HALF_TAPS - 1) as u32;
+const OS_PREWARM_2X: usize = 2 * OS_LATENCY_2X as usize;
+const OS_PREWARM_4X: usize = 2 * OS_LATENCY_4X as usize;
+const DRY_DELAY_CAPACITY: usize = 64;
+const PRE_CLIP_HISTORY_CAPACITY: usize = 128;
+
+/// Symmetric half-band Kaiser FIR taps (M1 = 16, N1 = 63, beta = 9.5, DC gain = 1.0).
+/// Entry `k` is h[center +/- (2*k + 1)]; center tap is 0.5 and all other even-offset taps are 0.
+const OS_STAGE1_COEFFS: [f64; OS_STAGE1_HALF_TAPS] = [
+    3.168_237_468_979_212_5e-1,
+    -1.017_218_547_138_291_2e-1,
+    5.659_876_082_246_77e-2,
+    -3.606_147_445_471_443e-2,
+    2.403_003_045_686_465_5e-2,
+    -1.614_514_209_444_557_4e-2,
+    1.072_155_678_165_167_2e-2,
+    -6.942_214_223_744_959e-3,
+    4.333_257_082_412_825e-3,
+    -2.577_613_171_005_612e-3,
+    1.441_504_644_545_985_5e-3,
+    -7.441_342_519_955_241e-4,
+    3.447_458_547_148_135_5e-4,
+    -1.362_876_889_645_795_2e-4,
+    4.097_385_158_315_905_4e-5,
+    -5.855_793_462_298_921e-6,
+];
+
+/// Symmetric half-band Kaiser FIR taps (M2 = 8, N2 = 31, beta = 10.0, DC gain = 1.0).
+const OS_STAGE2_COEFFS: [f64; OS_STAGE2_HALF_TAPS] = [
+    3.116_604_621_228_969e-1,
+    -8.760_672_714_267_398e-2,
+    3.703_885_555_945_119e-2,
+    -1.525_166_709_353_790_7e-2,
+    5.370_516_493_277_245e-3,
+    -1.438_436_433_567_443_4e-3,
+    2.345_329_308_601_722e-4,
+    -7.536_436_706_168_643e-6,
+];
 
 // ----------------------------------------------------------------------------
 // Helper Functions for Lock-Free Atomic f32 Storage
@@ -51,6 +94,16 @@ fn load_f32_relaxed(atom: &AtomicU32) -> f32 {
 #[inline(always)]
 fn flush_denormal(x: f32) -> f32 {
     if x.is_finite() && x.abs() > DENORMAL_FLUSH_THRESHOLD {
+        x
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn flush_denormal_f64(x: f64) -> f64 {
+    const MAX_F32: f64 = f32::MAX as f64;
+    if x.is_finite() && x.abs() > DENORMAL_FLUSH_THRESHOLD_F64 && x.abs() <= MAX_F32 {
         x
     } else {
         0.0
@@ -114,6 +167,39 @@ impl ClipperMode {
             ClipperMode::SoftClip => 0,
             ClipperMode::HardClip => 1,
             ClipperMode::Bypass => 2,
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Clipper Oversampling Enumeration
+// ----------------------------------------------------------------------------
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub enum Oversampling {
+    #[default]
+    #[id = "1x"]
+    #[name = "1x (Off)"]
+    Off,
+
+    #[id = "2x"]
+    #[name = "2x"]
+    X2,
+
+    #[id = "4x"]
+    #[name = "4x"]
+    X4,
+}
+
+impl Oversampling {
+    /// Returns the exact integer host-rate latency in samples introduced by the linear-phase
+    /// clipper oversampler for this factor.
+    #[inline(always)]
+    pub const fn latency_samples(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::X2 => OS_LATENCY_2X,
+            Self::X4 => OS_LATENCY_4X,
         }
     }
 }
@@ -298,6 +384,238 @@ impl StereoBiquad {
     }
 }
 
+/// Mono linear-phase polyphase 2x half-band FIR upsampler and decimator using fixed-size
+/// power-of-2 ring buffers (`EVEN_N == 2 * M`) and symmetric tap folding in `f64`.
+/// Combined upsample + downsample latency is exactly `2 * M - 1` samples at the base rate.
+#[derive(Clone, Debug)]
+struct HalfBand2xChannel<const M: usize, const EVEN_N: usize> {
+    up_buf: [f64; EVEN_N],
+    up_pos: usize,
+    dn_even_buf: [f64; EVEN_N],
+    dn_even_pos: usize,
+    dn_odd_buf: [f64; M],
+    dn_odd_pos: usize,
+}
+
+impl<const M: usize, const EVEN_N: usize> Default for HalfBand2xChannel<M, EVEN_N> {
+    fn default() -> Self {
+        Self {
+            up_buf: [0.0; EVEN_N],
+            up_pos: 0,
+            dn_even_buf: [0.0; EVEN_N],
+            dn_even_pos: 0,
+            dn_odd_buf: [0.0; M],
+            dn_odd_pos: 0,
+        }
+    }
+}
+
+impl<const M: usize, const EVEN_N: usize> HalfBand2xChannel<M, EVEN_N> {
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.up_buf = [0.0; EVEN_N];
+        self.up_pos = 0;
+        self.dn_even_buf = [0.0; EVEN_N];
+        self.dn_even_pos = 0;
+        self.dn_odd_buf = [0.0; M];
+        self.dn_odd_pos = 0;
+    }
+
+    #[inline(always)]
+    fn upsample(&mut self, x: f64, coeffs: &[f64; M]) -> (f64, f64) {
+        let even_mask = EVEN_N - 1;
+        let clean_x = flush_denormal_f64(x);
+        self.up_pos = (self.up_pos + 1) & even_mask;
+        self.up_buf[self.up_pos] = clean_x;
+
+        let mut acc = 0.0_f64;
+        for (k, &coeff) in coeffs.iter().enumerate() {
+            let i1 = self.up_pos.wrapping_sub(M - 1 - k) & even_mask;
+            let i2 = self.up_pos.wrapping_sub(M + k) & even_mask;
+            acc += coeff * (self.up_buf[i1] + self.up_buf[i2]);
+        }
+        let y_even = flush_denormal_f64(2.0 * acc);
+        let y_odd = self.up_buf[self.up_pos.wrapping_sub(M - 1) & even_mask];
+        (y_even, y_odd)
+    }
+
+    #[inline(always)]
+    fn downsample(&mut self, y_even: f64, y_odd: f64, coeffs: &[f64; M]) -> f64 {
+        let even_mask = EVEN_N - 1;
+        let odd_mask = M - 1;
+        let clean_even = flush_denormal_f64(y_even);
+        let clean_odd = flush_denormal_f64(y_odd);
+
+        self.dn_even_pos = (self.dn_even_pos + 1) & even_mask;
+        self.dn_even_buf[self.dn_even_pos] = clean_even;
+
+        let delayed_odd = self.dn_odd_buf[self.dn_odd_pos];
+        let mut acc = 0.0_f64;
+        for (k, &coeff) in coeffs.iter().enumerate() {
+            let i1 = self.dn_even_pos.wrapping_sub(M - 1 - k) & even_mask;
+            let i2 = self.dn_even_pos.wrapping_sub(M + k) & even_mask;
+            acc += coeff * (self.dn_even_buf[i1] + self.dn_even_buf[i2]);
+        }
+        let z = flush_denormal_f64(acc + 0.5 * delayed_odd);
+
+        self.dn_odd_buf[self.dn_odd_pos] = clean_odd;
+        self.dn_odd_pos = (self.dn_odd_pos + 1) & odd_mask;
+        z
+    }
+}
+
+/// Cascaded 2x/4x stereo linear-phase clipper oversampler with zero heap allocations.
+/// Stage 1 yields exact integer latency 31 samples (2x); Stage 1 + Stage 2 with a 1-sample
+/// 2x-rate alignment register yields exact integer latency 39 samples (4x).
+#[derive(Clone, Debug, Default)]
+struct StereoClipperOversampler {
+    stage1_l: HalfBand2xChannel<OS_STAGE1_HALF_TAPS, OS_STAGE1_EVEN_N>,
+    stage1_r: HalfBand2xChannel<OS_STAGE1_HALF_TAPS, OS_STAGE1_EVEN_N>,
+    stage2_l: HalfBand2xChannel<OS_STAGE2_HALF_TAPS, OS_STAGE2_EVEN_N>,
+    stage2_r: HalfBand2xChannel<OS_STAGE2_HALF_TAPS, OS_STAGE2_EVEN_N>,
+    align_prev_l: f64,
+    align_prev_r: f64,
+}
+
+impl StereoClipperOversampler {
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.stage1_l.reset();
+        self.stage1_r.reset();
+        self.stage2_l.reset();
+        self.stage2_r.reset();
+        self.align_prev_l = 0.0;
+        self.align_prev_r = 0.0;
+    }
+
+    #[inline(always)]
+    fn process_2x<F>(&mut self, in_l: f32, in_r: f32, mut eval_clip: F) -> (f32, f32, bool)
+    where
+        F: FnMut(f32, f32) -> (f32, f32, bool),
+    {
+        let (l0, l1) = self.stage1_l.upsample(in_l as f64, &OS_STAGE1_COEFFS);
+        let (r0, r1) = self.stage1_r.upsample(in_r as f64, &OS_STAGE1_COEFFS);
+        let (cl0, cr0, clip0) = eval_clip(l0 as f32, r0 as f32);
+        let (cl1, cr1, clip1) = eval_clip(l1 as f32, r1 as f32);
+        let out_l = self
+            .stage1_l
+            .downsample(cl0 as f64, cl1 as f64, &OS_STAGE1_COEFFS);
+        let out_r = self
+            .stage1_r
+            .downsample(cr0 as f64, cr1 as f64, &OS_STAGE1_COEFFS);
+        (
+            flush_denormal(out_l as f32),
+            flush_denormal(out_r as f32),
+            clip0 || clip1,
+        )
+    }
+
+    #[inline(always)]
+    fn process_4x<F>(&mut self, in_l: f32, in_r: f32, mut eval_clip: F) -> (f32, f32, bool)
+    where
+        F: FnMut(f32, f32) -> (f32, f32, bool),
+    {
+        let (m0_l, m1_l) = self.stage1_l.upsample(in_l as f64, &OS_STAGE1_COEFFS);
+        let (m0_r, m1_r) = self.stage1_r.upsample(in_r as f64, &OS_STAGE1_COEFFS);
+
+        let (q0_l, q1_l) = self.stage2_l.upsample(m0_l, &OS_STAGE2_COEFFS);
+        let (q0_r, q1_r) = self.stage2_r.upsample(m0_r, &OS_STAGE2_COEFFS);
+        let (cq0_l, cq0_r, clip0) = eval_clip(q0_l as f32, q0_r as f32);
+        let (cq1_l, cq1_r, clip1) = eval_clip(q1_l as f32, q1_r as f32);
+        let r0_l = self
+            .stage2_l
+            .downsample(cq0_l as f64, cq1_l as f64, &OS_STAGE2_COEFFS);
+        let r0_r = self
+            .stage2_r
+            .downsample(cq0_r as f64, cq1_r as f64, &OS_STAGE2_COEFFS);
+
+        let (q2_l, q3_l) = self.stage2_l.upsample(m1_l, &OS_STAGE2_COEFFS);
+        let (q2_r, q3_r) = self.stage2_r.upsample(m1_r, &OS_STAGE2_COEFFS);
+        let (cq2_l, cq2_r, clip2) = eval_clip(q2_l as f32, q2_r as f32);
+        let (cq3_l, cq3_r, clip3) = eval_clip(q3_l as f32, q3_r as f32);
+        let r1_l = self
+            .stage2_l
+            .downsample(cq2_l as f64, cq3_l as f64, &OS_STAGE2_COEFFS);
+        let r1_r = self
+            .stage2_r
+            .downsample(cq2_r as f64, cq3_r as f64, &OS_STAGE2_COEFFS);
+
+        let out_l = self
+            .stage1_l
+            .downsample(self.align_prev_l, r0_l, &OS_STAGE1_COEFFS);
+        let out_r = self
+            .stage1_r
+            .downsample(self.align_prev_r, r0_r, &OS_STAGE1_COEFFS);
+        self.align_prev_l = flush_denormal_f64(r1_l);
+        self.align_prev_r = flush_denormal_f64(r1_r);
+
+        (
+            flush_denormal(out_l as f32),
+            flush_denormal(out_r as f32),
+            clip0 || clip1 || clip2 || clip3,
+        )
+    }
+}
+
+/// Fixed-size power-of-2 stereo integer delay line and history ring buffer.
+/// Always records incoming samples (even when `delay_samples == 0`) so live oversampling factor
+/// switches never drop the dry path to zero while remaining bit-exact at `1x`.
+#[derive(Clone, Debug)]
+struct StereoDelayLine<const N: usize> {
+    buf_l: [f32; N],
+    buf_r: [f32; N],
+    write_pos: usize,
+}
+
+impl<const N: usize> Default for StereoDelayLine<N> {
+    fn default() -> Self {
+        Self {
+            buf_l: [0.0; N],
+            buf_r: [0.0; N],
+            write_pos: 0,
+        }
+    }
+}
+
+impl<const N: usize> StereoDelayLine<N> {
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.buf_l = [0.0; N];
+        self.buf_r = [0.0; N];
+        self.write_pos = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, in_l: f32, in_r: f32) {
+        let mask = N - 1;
+        self.buf_l[self.write_pos] = in_l;
+        self.buf_r[self.write_pos] = in_r;
+        self.write_pos = (self.write_pos + 1) & mask;
+    }
+
+    /// Reads the stereo sample pushed `age` samples ago (`age == 1` is the most recent sample).
+    #[inline(always)]
+    fn read_back(&self, age: usize) -> (f32, f32) {
+        let mask = N - 1;
+        let clamped_age = age.clamp(1, N);
+        let read_pos = self.write_pos.wrapping_sub(clamped_age) & mask;
+        (self.buf_l[read_pos], self.buf_r[read_pos])
+    }
+
+    #[inline(always)]
+    fn process(&mut self, in_l: f32, in_r: f32, delay_samples: usize) -> (f32, f32) {
+        let mask = N - 1;
+        let clamped_delay = delay_samples.min(N - 1);
+        self.buf_l[self.write_pos] = in_l;
+        self.buf_r[self.write_pos] = in_r;
+        let read_pos = self.write_pos.wrapping_sub(clamped_delay) & mask;
+        let out_l = self.buf_l[read_pos];
+        let out_r = self.buf_r[read_pos];
+        self.write_pos = (self.write_pos + 1) & mask;
+        (out_l, out_r)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DspConfig {
     pub input_db: f32,
@@ -313,6 +631,7 @@ pub struct DspConfig {
     pub eq_mid_cut_db: f32,
     pub eq_high_shelf_db: f32,
     pub clipper_mode: ClipperMode,
+    pub oversampling: Oversampling,
     pub ceiling_db: f32,
     pub mix_pct: f32,
     pub gain_match: bool,
@@ -335,6 +654,7 @@ impl Default for DspConfig {
             eq_mid_cut_db: 0.0,
             eq_high_shelf_db: 0.0,
             clipper_mode: ClipperMode::SoftClip,
+            oversampling: Oversampling::Off,
             ceiling_db: 0.0,
             mix_pct: 100.0,
             gain_match: false,
@@ -387,6 +707,12 @@ pub struct StereoPunchDsp {
     clipper_phases: [f32; 3],
     clipper_xfade_step: f32,
     clipper_primed: bool,
+    active_oversampling: Oversampling,
+    clipper_os: StereoClipperOversampler,
+    dry_delay: StereoDelayLine<DRY_DELAY_CAPACITY>,
+    pre_clip_history: StereoDelayLine<PRE_CLIP_HISTORY_CAPACITY>,
+    pre_clip_filled: usize,
+    os_needs_prewarm: bool,
     cached_input_db: f32,
     cached_input_gain: f32,
     cached_ceiling_db: f32,
@@ -404,6 +730,7 @@ pub struct StereoPunchDsp {
     bypass_wet: f32,
     bypass_step: f32,
     bypass_settled: bool,
+    bypass_unbypass_prime_remaining: usize,
 }
 
 impl Default for StereoPunchDsp {
@@ -442,6 +769,12 @@ impl Default for StereoPunchDsp {
             clipper_phases: [1.0, 0.0, 0.0],
             clipper_xfade_step: 0.0,
             clipper_primed: false,
+            active_oversampling: Oversampling::Off,
+            clipper_os: StereoClipperOversampler::default(),
+            dry_delay: StereoDelayLine::default(),
+            pre_clip_history: StereoDelayLine::default(),
+            pre_clip_filled: 0,
+            os_needs_prewarm: false,
             cached_input_db: 0.0,
             cached_input_gain: 1.0,
             cached_ceiling_db: 0.0,
@@ -459,6 +792,7 @@ impl Default for StereoPunchDsp {
             bypass_wet: 1.0,
             bypass_step: 0.0,
             bypass_settled: false,
+            bypass_unbypass_prime_remaining: 0,
         };
         dsp.update_ballistics(48000.0, 3.0, 80.0, ReleaseMode::Manual);
         dsp.update_sidechain_hpf(48000.0, 20.0);
@@ -469,6 +803,13 @@ impl Default for StereoPunchDsp {
         dsp.update_switch_ramp_coeffs(48000.0);
         dsp
     }
+}
+
+/// Resolved output clipper evaluation mode for the current host sample.
+#[derive(Clone, Copy, Debug)]
+enum ClipperEvalMode {
+    Settled(ClipperMode),
+    Blend { w0: f32, w1: f32, w2: f32 },
 }
 
 impl StereoPunchDsp {
@@ -572,10 +913,51 @@ impl StereoPunchDsp {
         self.update_bypass_coeff(sr);
         self.update_eq_ramp_coeff(sr);
         self.update_switch_ramp_coeffs(sr);
+        self.clipper_os.reset();
+        self.dry_delay.reset();
+        self.pre_clip_history.reset();
+        self.pre_clip_filled = 0;
+        self.os_needs_prewarm = false;
+        let in_silent_bypass_or_prime = self.bypass_settled
+            || self.bypass_unbypass_prime_remaining > 0
+            || self.bypass_wet <= 0.0;
+        self.bypass_unbypass_prime_remaining = if in_silent_bypass_or_prime {
+            self.active_oversampling.latency_samples() as usize
+        } else {
+            0
+        };
+    }
+
+    /// Updates the active clipper oversampling factor without allocations.
+    /// Keeps `dry_delay` and `pre_clip_history` live across runtime factor switches so neither
+    /// global bypass nor active playback drops to silence during the FIR startup window, while
+    /// preserving/re-arming unbypass FIR priming whenever the wet path is silent.
+    #[inline(always)]
+    pub fn set_oversampling(&mut self, oversampling: Oversampling) {
+        if oversampling != self.active_oversampling {
+            self.active_oversampling = oversampling;
+            self.clipper_os.reset();
+            let in_silent_bypass_or_prime = self.bypass_settled
+                || self.bypass_unbypass_prime_remaining > 0
+                || self.bypass_wet <= 0.0;
+            if in_silent_bypass_or_prime {
+                self.bypass_unbypass_prime_remaining = oversampling.latency_samples() as usize;
+                self.os_needs_prewarm = false;
+            } else {
+                self.bypass_unbypass_prime_remaining = 0;
+                self.os_needs_prewarm =
+                    oversampling != Oversampling::Off && self.pre_clip_filled > 0;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn active_latency_samples(&self) -> u32 {
+        self.active_oversampling.latency_samples()
     }
 
     /// Resets post-detector audio stages skipped during settled bypass while keeping the
-    /// feed-forward compressor detector and envelopes live for burst-free unbypass.
+    /// feed-forward compressor detector, envelopes, and dry alignment delay line live.
     #[inline(always)]
     fn reset_bypassed_audio_stage_state(&mut self) {
         self.eq_low_cut.reset();
@@ -587,6 +969,10 @@ impl StereoPunchDsp {
         self.auto_makeup_primed = false;
         self.clipper_phases = [1.0, 0.0, 0.0];
         self.clipper_primed = false;
+        self.clipper_os.reset();
+        self.pre_clip_history.reset();
+        self.pre_clip_filled = 0;
+        self.os_needs_prewarm = false;
     }
 
     #[inline(always)]
@@ -606,18 +992,24 @@ impl StereoPunchDsp {
         self.bypass_settled = bypass;
         if bypass {
             self.reset_transient_processing_state();
+            self.bypass_unbypass_prime_remaining =
+                self.active_oversampling.latency_samples() as usize;
+        } else {
+            self.bypass_unbypass_prime_remaining = 0;
         }
     }
 
     #[inline(always)]
     pub fn reset(&mut self) {
         self.reset_transient_processing_state();
+        self.dry_delay.reset();
         self.gm_in_ms = 0.0;
         self.gm_post_ms = 0.0;
         self.gm_presence_ms = 0.0;
         self.gm_gain_db = 0.0;
         self.bypass_wet = 1.0;
         self.bypass_settled = false;
+        self.bypass_unbypass_prime_remaining = 0;
     }
 
     #[inline(always)]
@@ -1037,22 +1429,11 @@ impl StereoPunchDsp {
         }
     }
 
-    /// Processes the output clipper with a 3-mode simplex crossfade (CLIPPER_XFADE_MS,
-    /// C1-smooth at endpoints and C0-continuous on mid-ramp reversals or 3-mode switches).
-    /// Zero extra overhead and bit-exact when settled; SoftClip <-> HardClip stays strictly
-    /// bounded by ceiling_lin; Bypass -> SoftClip/HardClip ramps smoothly from unclipped
-    /// input down to ceiling_lin over CLIPPER_XFADE_MS to avoid a step click.
+    /// Advances the 3-mode simplex crossfade once per host sample and returns either a settled
+    /// single mode or normalized blend weights `(w0, w1, w2)` summing to 1.0.
     #[inline(always)]
-    fn process_clipper(
-        &mut self,
-        eq_l: f32,
-        eq_r: f32,
-        mode: ClipperMode,
-        ceiling_lin: f32,
-    ) -> (f32, f32, bool) {
+    fn resolve_clipper_weights(&mut self, mode: ClipperMode) -> ClipperEvalMode {
         let target_idx = mode.index();
-        let over = eq_l.abs() > ceiling_lin || eq_r.abs() > ceiling_lin;
-        let settled_clipped = mode != ClipperMode::Bypass && over;
 
         let phases_valid = self.clipper_phases[0].is_finite()
             && self.clipper_phases[1].is_finite()
@@ -1064,8 +1445,7 @@ impl StereoPunchDsp {
         }
 
         if self.clipper_phases[target_idx] >= 1.0 {
-            let (out_l, out_r) = Self::apply_clipper_mode(mode, eq_l, eq_r, ceiling_lin);
-            return (out_l, out_r, settled_clipped);
+            return ClipperEvalMode::Settled(mode);
         }
 
         let step = self.clipper_xfade_step;
@@ -1082,52 +1462,127 @@ impl StereoPunchDsp {
         if self.clipper_phases[target_idx] >= 1.0 {
             self.clipper_phases = [0.0, 0.0, 0.0];
             self.clipper_phases[target_idx] = 1.0;
-            let (out_l, out_r) = Self::apply_clipper_mode(mode, eq_l, eq_r, ceiling_lin);
-            return (out_l, out_r, settled_clipped);
+            return ClipperEvalMode::Settled(mode);
         }
 
         let w0 = smoothstep01(self.clipper_phases[0]);
         let w1 = smoothstep01(self.clipper_phases[1]);
         let w2 = smoothstep01(self.clipper_phases[2]);
         let sum_w = w0 + w1 + w2;
-        let inv_sum = if sum_w > 0.0 && sum_w.is_finite() {
-            1.0 / sum_w
+        if sum_w > 0.0 && sum_w.is_finite() {
+            let inv_sum = 1.0 / sum_w;
+            ClipperEvalMode::Blend {
+                w0: w0 * inv_sum,
+                w1: w1 * inv_sum,
+                w2: w2 * inv_sum,
+            }
         } else {
-            let (out_l, out_r) = Self::apply_clipper_mode(mode, eq_l, eq_r, ceiling_lin);
-            return (out_l, out_r, settled_clipped);
-        };
+            ClipperEvalMode::Settled(mode)
+        }
+    }
 
-        let mut out_l = 0.0_f32;
-        let mut out_r = 0.0_f32;
-        if w0 > 0.0 {
-            let (sl, sr) =
-                Self::apply_clipper_mode(ClipperMode::SoftClip, eq_l, eq_r, ceiling_lin);
-            let w = w0 * inv_sum;
-            out_l += sl * w;
-            out_r += sr * w;
+    /// Evaluates the clipper transfer curves for a single stereo sample pair.
+    #[inline(always)]
+    fn eval_clipper_weighted(
+        in_l: f32,
+        in_r: f32,
+        ceiling_lin: f32,
+        eval_mode: ClipperEvalMode,
+    ) -> (f32, f32, bool) {
+        let over = in_l.abs() > ceiling_lin || in_r.abs() > ceiling_lin;
+
+        match eval_mode {
+            ClipperEvalMode::Settled(mode) => {
+                let (out_l, out_r) = Self::apply_clipper_mode(mode, in_l, in_r, ceiling_lin);
+                (out_l, out_r, mode != ClipperMode::Bypass && over)
+            }
+            ClipperEvalMode::Blend { w0, w1, w2 } => {
+                let mut out_l = 0.0_f32;
+                let mut out_r = 0.0_f32;
+                if w0 > 0.0 {
+                    let (sl, sr) =
+                        Self::apply_clipper_mode(ClipperMode::SoftClip, in_l, in_r, ceiling_lin);
+                    out_l += sl * w0;
+                    out_r += sr * w0;
+                }
+                if w1 > 0.0 {
+                    let (hl, hr) =
+                        Self::apply_clipper_mode(ClipperMode::HardClip, in_l, in_r, ceiling_lin);
+                    out_l += hl * w1;
+                    out_r += hr * w1;
+                }
+                if w2 > 0.0 {
+                    out_l += in_l * w2;
+                    out_r += in_r * w2;
+                }
+                if w2 <= 0.0 {
+                    // Prevent 1-ULP f32 rounding overshoot above ceiling_lin when blending SoftClip and HardClip.
+                    out_l = out_l.clamp(-ceiling_lin, ceiling_lin);
+                    out_r = out_r.clamp(-ceiling_lin, ceiling_lin);
+                }
+
+                // Report clipping whenever any active clipping curve (SoftClip or HardClip) has non-zero weight
+                // and the input exceeds ceiling_lin, matching actual clipping activity during crossfades.
+                let active_clipped = (w0 > 0.0 || w1 > 0.0) && over;
+                (out_l, out_r, active_clipped)
+            }
         }
-        if w1 > 0.0 {
-            let (hl, hr) =
-                Self::apply_clipper_mode(ClipperMode::HardClip, eq_l, eq_r, ceiling_lin);
-            let w = w1 * inv_sum;
-            out_l += hl * w;
-            out_r += hr * w;
-        }
-        if w2 > 0.0 {
-            let w = w2 * inv_sum;
-            out_l += eq_l * w;
-            out_r += eq_r * w;
-        }
-        if w2 <= 0.0 {
-            // Prevent 1-ULP f32 rounding overshoot above ceiling_lin when blending SoftClip and HardClip.
-            out_l = out_l.clamp(-ceiling_lin, ceiling_lin);
-            out_r = out_r.clamp(-ceiling_lin, ceiling_lin);
+    }
+
+    /// Processes the output clipper with a 3-mode simplex crossfade (CLIPPER_XFADE_MS,
+    /// C1-smooth at endpoints and C0-continuous on mid-ramp reversals or 3-mode switches)
+    /// and selectable linear-phase oversampling (`1x` / `2x` / `4x`).
+    #[inline(always)]
+    fn process_clipper(
+        &mut self,
+        eq_l: f32,
+        eq_r: f32,
+        mode: ClipperMode,
+        ceiling_lin: f32,
+    ) -> (f32, f32, bool) {
+        let eval_mode = self.resolve_clipper_weights(mode);
+        let clean_eq_l = flush_denormal(eq_l);
+        let clean_eq_r = flush_denormal(eq_r);
+
+        if self.os_needs_prewarm {
+            self.os_needs_prewarm = false;
+            match self.active_oversampling {
+                Oversampling::Off => {}
+                Oversampling::X2 => {
+                    let count = self.pre_clip_filled.min(OS_PREWARM_2X);
+                    for age in (1..=count).rev() {
+                        let (hl, hr) = self.pre_clip_history.read_back(age);
+                        let _ = self.clipper_os.process_2x(hl, hr, |l, r| {
+                            Self::eval_clipper_weighted(l, r, ceiling_lin, eval_mode)
+                        });
+                    }
+                }
+                Oversampling::X4 => {
+                    let count = self.pre_clip_filled.min(OS_PREWARM_4X);
+                    for age in (1..=count).rev() {
+                        let (hl, hr) = self.pre_clip_history.read_back(age);
+                        let _ = self.clipper_os.process_4x(hl, hr, |l, r| {
+                            Self::eval_clipper_weighted(l, r, ceiling_lin, eval_mode)
+                        });
+                    }
+                }
+            }
         }
 
-        // Report clipping whenever any active clipping curve (SoftClip or HardClip) has non-zero weight
-        // and the input exceeds ceiling_lin, matching actual clipping activity during crossfades.
-        let active_clipped = (w0 > 0.0 || w1 > 0.0) && over;
-        (out_l, out_r, active_clipped)
+        self.pre_clip_history.push(clean_eq_l, clean_eq_r);
+        if self.pre_clip_filled < OS_PREWARM_4X {
+            self.pre_clip_filled += 1;
+        }
+
+        match self.active_oversampling {
+            Oversampling::Off => Self::eval_clipper_weighted(eq_l, eq_r, ceiling_lin, eval_mode),
+            Oversampling::X2 => self.clipper_os.process_2x(eq_l, eq_r, |l, r| {
+                Self::eval_clipper_weighted(l, r, ceiling_lin, eval_mode)
+            }),
+            Oversampling::X4 => self.clipper_os.process_4x(eq_l, eq_r, |l, r| {
+                Self::eval_clipper_weighted(l, r, ceiling_lin, eval_mode)
+            }),
+        }
     }
 
     /// Processes a single stereo sample frame without allocations or locks.
@@ -1137,18 +1592,36 @@ impl StereoPunchDsp {
         let dry_l = sanitize_sample(raw_l);
         let dry_r = sanitize_sample(raw_r);
 
-        // Advance linear soft-bypass ramp (10 ms) with finite guard
+        // Guard non-finite soft-bypass state before evaluating oversampling priming logic
         if !self.bypass_wet.is_finite() {
             self.bypass_wet = if cfg.bypass { 0.0 } else { 1.0 };
             if cfg.bypass {
                 self.bypass_settled = false;
+            } else {
+                self.bypass_unbypass_prime_remaining = 0;
             }
         }
+
+        // Apply clipper oversampling factor changes cleanly before dry-delay alignment
+        self.set_oversampling(cfg.oversampling);
+        let delay_samples = self.active_oversampling.latency_samples() as usize;
+        let (delayed_dry_l, delayed_dry_r) = self.dry_delay.process(dry_l, dry_r, delay_samples);
+
+        // Advance linear soft-bypass ramp (10 ms) with L-sample FIR priming on unbypass
+        let mut priming_unbypass = false;
         let target_wet = if cfg.bypass { 0.0 } else { 1.0 };
         if self.bypass_wet < target_wet {
-            self.bypass_wet = (self.bypass_wet + self.bypass_step).min(1.0);
+            if self.bypass_unbypass_prime_remaining > 0 {
+                self.bypass_unbypass_prime_remaining -= 1;
+                priming_unbypass = true;
+            } else {
+                self.bypass_wet = (self.bypass_wet + self.bypass_step).min(1.0);
+            }
         } else if self.bypass_wet > target_wet {
             self.bypass_wet = (self.bypass_wet - self.bypass_step).max(0.0);
+            self.bypass_unbypass_prime_remaining = 0;
+        } else if !cfg.bypass {
+            self.bypass_unbypass_prime_remaining = 0;
         }
 
         // Update detector and envelope coefficients only if parameters changed
@@ -1224,16 +1697,17 @@ impl StereoPunchDsp {
         self.auto_slow_gr_db = self.auto_slow_gr_db.min(self.env_gr_db);
 
         // Settled bypass: detector/envelopes keep tracking live input so unbypass with slow attack
-        // never bursts, while output stays bit-transparent passthrough, GR/clip report 0/false,
-        // Gain Match remains frozen, and bypassed audio stages are reset once on entry.
+        // never bursts, while output stays bit-transparent delayed passthrough, GR/clip report
+        // 0/false, Gain Match remains frozen, and bypassed audio stages are reset once on entry.
         if cfg.bypass && self.bypass_wet <= 0.0 {
             if !self.bypass_settled {
                 self.reset_bypassed_audio_stage_state();
                 self.bypass_settled = true;
+                self.bypass_unbypass_prime_remaining = delay_samples;
             }
             return SampleOutput {
-                out_l: dry_l,
-                out_r: dry_r,
+                out_l: delayed_dry_l,
+                out_r: delayed_dry_r,
                 gr_db: 0.0,
                 clipped: false,
                 gain_match_db: self.gm_gain_db,
@@ -1262,30 +1736,30 @@ impl StereoPunchDsp {
         let (eq_l, eq_r) = self.eq_mid_cut.process_sample(eq_l, eq_r);
         let (eq_l, eq_r) = self.eq_high_shelf.process_sample(eq_l, eq_r);
 
-        // 6. Final Clipper Stage (Soft Knee Saturation + Hard Ceiling + C1 Mode Crossfade)
+        // 6. Final Clipper Stage (Soft Knee / Hard Ceiling + C1 Mode Crossfade + Linear-Phase OS)
         let ceiling_lin = self.resolve_ceiling_lin(cfg.ceiling_db);
         let (wet_l, wet_r, clipped) =
             self.process_clipper(eq_l, eq_r, cfg.clipper_mode, ceiling_lin);
 
-        // 7. Parallel Mix (Dry / Wet %)
-        // Bit-exact dry path at 0.0% mix
+        // 7. Parallel Mix (Dry / Wet %) aligned with oversampler integer latency
+        // Bit-exact delayed dry path at 0.0% mix
         let wet = (cfg.mix_pct * 0.01).clamp(0.0, 1.0);
         let (mixed_l, mixed_r) = if wet <= 0.0 {
-            (dry_l, dry_r)
+            (delayed_dry_l, delayed_dry_r)
         } else if wet >= 1.0 {
             (wet_l, wet_r)
         } else {
             let dry_weight = 1.0 - wet;
             (
-                dry_l * dry_weight + wet_l * wet,
-                dry_r * dry_weight + wet_r * wet,
+                delayed_dry_l * dry_weight + wet_l * wet,
+                delayed_dry_r * dry_weight + wet_r * wet,
             )
         };
 
-        // 8. Post-Processing Gain Match (Feed-Forward Stereo-Linked RMS)
-        // While ramping into bypass, freeze RMS accumulators and trim for seamless A/B return
-        if !cfg.bypass {
-            let in_sq = 0.5 * (dry_l * dry_l + dry_r * dry_r);
+        // 8. Post-Processing Gain Match (Feed-Forward Stereo-Linked RMS, time-aligned with delayed dry)
+        // While ramping into bypass or priming FIR on unbypass, freeze RMS accumulators and trim
+        if !cfg.bypass && !priming_unbypass {
+            let in_sq = 0.5 * (delayed_dry_l * delayed_dry_l + delayed_dry_r * delayed_dry_r);
             let post_sq = 0.5 * (mixed_l * mixed_l + mixed_r * mixed_r);
 
             // Fast presence detector freezes (Hold) RMS & trim below -60 dBFS
@@ -1328,7 +1802,10 @@ impl StereoPunchDsp {
                 let gm_lin = db_to_lin(self.gm_gain_db);
                 let ml = mixed_l * gm_lin;
                 let mr = mixed_r * gm_lin;
-                let over = !cfg.bypass && cfg.gain_match && (ml.abs() > 1.0 || mr.abs() > 1.0);
+                let over = !cfg.bypass
+                    && !priming_unbypass
+                    && cfg.gain_match
+                    && (ml.abs() > 1.0 || mr.abs() > 1.0);
                 (ml, mr, over)
             } else {
                 (mixed_l, mixed_r, false)
@@ -1337,11 +1814,13 @@ impl StereoPunchDsp {
         // 9. Soft-Bypass Crossfade + Final Safety Sanitization & Clamp [-4.0, 4.0]
         let (final_l, final_r) = if self.bypass_wet >= 1.0 {
             (matched_l, matched_r)
+        } else if self.bypass_wet <= 0.0 {
+            (delayed_dry_l, delayed_dry_r)
         } else {
             let dry_weight = 1.0 - self.bypass_wet;
             (
-                dry_l * dry_weight + matched_l * self.bypass_wet,
-                dry_r * dry_weight + matched_r * self.bypass_wet,
+                delayed_dry_l * dry_weight + matched_l * self.bypass_wet,
+                delayed_dry_r * dry_weight + matched_r * self.bypass_wet,
             )
         };
         let out_l = sanitize_sample(final_l);
@@ -1351,7 +1830,7 @@ impl StereoPunchDsp {
             out_l,
             out_r,
             gr_db: if cfg.bypass { 0.0 } else { self.env_gr_db },
-            clipped: if cfg.bypass {
+            clipped: if cfg.bypass || priming_unbypass {
                 false
             } else {
                 clipped || gain_match_clipped
@@ -1469,6 +1948,9 @@ pub struct OmorePunchParams {
 
     #[id = "clipper_mode"]
     pub clipper_mode: EnumParam<ClipperMode>,
+
+    #[id = "oversampling"]
+    pub oversampling: EnumParam<Oversampling>,
 
     #[id = "ceiling_db"]
     pub ceiling_db: FloatParam,
@@ -1622,6 +2104,8 @@ impl Default for OmorePunchParams {
 
             clipper_mode: EnumParam::new("Clipper Mode", ClipperMode::SoftClip),
 
+            oversampling: EnumParam::new("Oversampling", Oversampling::Off),
+
             ceiling_db: FloatParam::new(
                 "Clip Ceiling",
                 0.0,
@@ -1761,6 +2245,11 @@ const ENUM_PARAM_SPECS: &[EnumParamSpec] = &[
         id: "clipper_mode",
         default_id: "soft_clip",
         variant_ids: &["soft_clip", "hard_clip", "bypass_clip"],
+    },
+    EnumParamSpec {
+        id: "oversampling",
+        default_id: "1x",
+        variant_ids: &["1x", "2x", "4x"],
     },
 ];
 
@@ -1911,6 +2400,7 @@ pub struct OmorePunch {
     dsp: StereoPunchDsp,
     meters: PeakMeterBallistics,
     telemetry: Arc<MeterTelemetry>,
+    reported_latency: u32,
 }
 
 impl Default for OmorePunch {
@@ -1931,6 +2421,7 @@ impl Default for OmorePunch {
             dsp,
             meters,
             telemetry,
+            reported_latency: 0,
         }
     }
 }
@@ -1974,13 +2465,18 @@ impl Plugin for OmorePunch {
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        context: &mut impl InitContext<Self>,
     ) -> bool {
+        let oversampling = self.params.oversampling.value();
         self.dsp.set_sample_rate(buffer_config.sample_rate);
         self.meters.set_sample_rate(self.dsp.sample_rate);
         self.meters.reset();
         self.dsp.reset();
+        self.dsp.set_oversampling(oversampling);
         self.dsp.sync_bypass_state(self.params.bypass.value());
+        let latency = oversampling.latency_samples();
+        self.reported_latency = latency;
+        context.set_latency_samples(latency);
         self.telemetry.clear_lifecycle_telemetry();
         self.telemetry.reset_peaks();
         true
@@ -1988,6 +2484,7 @@ impl Plugin for OmorePunch {
 
     fn reset(&mut self) {
         self.dsp.reset();
+        self.dsp.set_oversampling(self.params.oversampling.value());
         self.dsp.sync_bypass_state(self.params.bypass.value());
         self.meters.reset();
         self.telemetry.clear_lifecycle_telemetry();
@@ -2018,7 +2515,7 @@ impl Plugin for OmorePunch {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let mut meter_block_max = [0.0_f32; 4];
         let mut meter_frames_seen = false;
@@ -2029,6 +2526,12 @@ impl Plugin for OmorePunch {
         let auto_makeup = self.params.auto_makeup.value();
         let release_mode = self.params.release_mode.value();
         let clipper_mode = self.params.clipper_mode.value();
+        let oversampling = self.params.oversampling.value();
+        let target_latency = oversampling.latency_samples();
+        if target_latency != self.reported_latency {
+            self.reported_latency = target_latency;
+            context.set_latency_samples(target_latency);
+        }
         let gain_match = self.params.gain_match.value();
         let mut last_bypass = self.params.bypass.value();
 
@@ -2057,6 +2560,7 @@ impl Plugin for OmorePunch {
                 eq_mid_cut_db: self.params.eq_mid_cut_db.smoothed.next(),
                 eq_high_shelf_db: self.params.eq_high_shelf_db.smoothed.next(),
                 clipper_mode,
+                oversampling,
                 ceiling_db: self.params.ceiling_db.smoothed.next(),
                 mix_pct: self.params.mix_pct.smoothed.next(),
                 gain_match,
@@ -3051,6 +3555,53 @@ fn draw_omore_punch_ui(
                                 100.0,
                                 SslKnobColor::ClipperMix,
                             );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("Oversampling:")
+                                        .monospace()
+                                        .strong(),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let current_os = params.oversampling.value();
+                                    for (os_mode, text) in [
+                                        (Oversampling::Off, "[1x]"),
+                                        (Oversampling::X2, "[2x]"),
+                                        (Oversampling::X4, "[4x]"),
+                                    ] {
+                                        let active = current_os == os_mode;
+                                        let fill = if active {
+                                            egui::Color32::from_rgb(195, 125, 20)
+                                        } else {
+                                            egui::Color32::from_rgb(45, 48, 58)
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(text).monospace().strong(),
+                                                )
+                                                .fill(fill),
+                                            )
+                                            .clicked()
+                                        {
+                                            setter.begin_set_parameter(&params.oversampling);
+                                            setter.set_parameter(&params.oversampling, os_mode);
+                                            setter.end_set_parameter(&params.oversampling);
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                let latency_spl = params.oversampling.value().latency_samples();
+                                ui.label(
+                                    egui::RichText::new(format!("Latency: {} spl", latency_spl))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(165, 172, 188)),
+                                );
+                            });
                         });
                     });
 
@@ -4337,6 +4888,7 @@ mod tests {
             eq_mid_cut_db: 0.0,
             eq_high_shelf_db: 0.0,
             clipper_mode: ClipperMode::Bypass,
+            oversampling: Oversampling::Off,
             ceiling_db: 0.0,
             mix_pct: 100.0,
             gain_match: false,
@@ -4402,6 +4954,7 @@ mod tests {
             eq_mid_cut_db: 0.0,
             eq_high_shelf_db: 0.0,
             clipper_mode: ClipperMode::Bypass,
+            oversampling: Oversampling::Off,
             ceiling_db: 0.0,
             mix_pct: 100.0,
             gain_match: false,
@@ -4471,6 +5024,7 @@ mod tests {
             eq_mid_cut_db: 0.0,
             eq_high_shelf_db: 0.0,
             clipper_mode: ClipperMode::Bypass,
+            oversampling: Oversampling::Off,
             ceiling_db: 0.0,
             mix_pct: 100.0,
             gain_match: false,
@@ -4539,6 +5093,7 @@ mod tests {
                 eq_mid_cut_db: 0.0,
                 eq_high_shelf_db: 0.0,
                 clipper_mode: mode,
+                oversampling: Oversampling::Off,
                 ceiling_db,
                 mix_pct: 100.0,
                 gain_match: false,
@@ -4912,6 +5467,7 @@ mod tests {
             eq_mid_cut_db: 0.0,
             eq_high_shelf_db: 0.0,
             clipper_mode: ClipperMode::HardClip,
+            oversampling: Oversampling::Off,
             ceiling_db: -4.0,
             mix_pct: 0.0,
             gain_match: false,
@@ -5016,6 +5572,7 @@ mod tests {
                     eq_mid_cut_db: -9.0,
                     eq_high_shelf_db: 12.0,
                     clipper_mode: ClipperMode::Bypass,
+                    oversampling: Oversampling::Off,
                     ceiling_db: 0.0,
                     mix_pct: 100.0,
                     gain_match,
@@ -6203,6 +6760,17 @@ mod tests {
             ..OmorePunchParams::default()
         };
         assert_ui_fits("bypass_on_with_gain_match", Arc::new(bypass_params), -12.0);
+
+        for (label, os_mode) in [
+            ("oversampling_2x", Oversampling::X2),
+            ("oversampling_4x", Oversampling::X4),
+        ] {
+            let os_params = OmorePunchParams {
+                oversampling: EnumParam::new("Oversampling", os_mode),
+                ..OmorePunchParams::default()
+            };
+            assert_ui_fits(label, Arc::new(os_params), 0.0);
+        }
     }
 
     #[test]
@@ -6305,6 +6873,45 @@ mod tests {
                 .any(|&(ptr, norm)| ptr == params_off.bypass.as_ptr() && norm >= 0.5),
             "Clicking [BYPASS: OFF] must set bypass=true, got {:?}",
             *off_calls
+        );
+        drop(off_calls);
+
+        // Verify Oversampling selector ([1x], [2x], [4x]) and Latency readout are painted and interactive
+        assert!(
+            out_off
+                .shapes
+                .iter()
+                .any(|c| find_text_rect(&c.shape, "Latency: 0 spl").is_some()),
+            "Expected default 'Latency: 0 spl' readout in Section 2"
+        );
+        let os_4x_pos = out_off
+            .shapes
+            .iter()
+            .find_map(|c| find_text_rect(&c.shape, "[4x]"))
+            .expect("[4x] oversampling button must be painted in Section 2")
+            .center();
+        let _ = render_off(vec![
+            egui::Event::PointerMoved(os_4x_pos),
+            egui::Event::PointerButton {
+                pos: os_4x_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = render_off(vec![egui::Event::PointerButton {
+            pos: os_4x_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let os_calls = gui_off.calls.lock().unwrap();
+        assert!(
+            os_calls
+                .iter()
+                .any(|&(ptr, norm)| ptr == params_off.oversampling.as_ptr() && (norm - 1.0).abs() < 1e-6),
+            "Clicking [4x] must set oversampling=X4 (norm 1.0), got {:?}",
+            *os_calls
         );
 
         // Phase B: bypass=true -> [BYPASS: ON] shown, controls remain editable under opacity 0.55
@@ -9582,7 +10189,7 @@ mod tests {
         };
         OmorePunch::filter_state(&mut state);
 
-        assert_eq!(state.params.len(), 17);
+        assert_eq!(state.params.len(), 18);
         assert!(!state.fields.contains_key("editor-state"));
 
         // Preserved legacy fields
@@ -9601,6 +10208,7 @@ mod tests {
         assert!(matches!(state.params.get("eq_low_cut_hz"), Some(ParamValue::F32(v)) if *v == 20.0));
         assert!(matches!(state.params.get("eq_mid_cut_db"), Some(ParamValue::F32(v)) if *v == 0.0));
         assert!(matches!(state.params.get("eq_high_shelf_db"), Some(ParamValue::F32(v)) if *v == 0.0));
+        assert!(matches!(state.params.get("oversampling"), Some(ParamValue::String(s)) if s == "1x"));
         assert!(matches!(state.params.get("ceiling_db"), Some(ParamValue::F32(v)) if *v == 0.0));
         assert!(matches!(state.params.get("mix_pct"), Some(ParamValue::F32(v)) if *v == 100.0));
         assert!(matches!(state.params.get("gain_match"), Some(ParamValue::Bool(false))));
@@ -9658,6 +10266,10 @@ mod tests {
             "clipper_mode".to_string(),
             ParamValue::String("invalid_clip_mode".to_string()),
         );
+        params.insert(
+            "oversampling".to_string(),
+            ParamValue::String("8x".to_string()),
+        );
         params.insert("auto_makeup".to_string(), ParamValue::I32(99));
         params.insert("gain_match".to_string(), ParamValue::F32(1.0));
         params.insert("gr_meter_db".to_string(), ParamValue::F32(-5.0));
@@ -9680,19 +10292,41 @@ mod tests {
             state.params.get("clipper_mode"),
             Some(ParamValue::String(s)) if s == "soft_clip"
         ));
+        assert!(matches!(
+            state.params.get("oversampling"),
+            Some(ParamValue::String(s)) if s == "1x"
+        ));
         assert!(matches!(state.params.get("auto_makeup"), Some(ParamValue::Bool(true))));
         assert!(matches!(state.params.get("gain_match"), Some(ParamValue::Bool(false))));
 
-        // Out-of-bounds enum index also falls back safely to default.
-        let mut bad_idx = PluginState {
+        // Valid integer enum index maps to variant id; out-of-bounds falls back safely to default.
+        let mut idx_state = PluginState {
             version: String::new(),
-            params: BTreeMap::from([("release_mode".to_string(), ParamValue::I32(42))]),
+            params: BTreeMap::from([
+                ("release_mode".to_string(), ParamValue::I32(42)),
+                ("oversampling".to_string(), ParamValue::I32(2)),
+            ]),
             fields: BTreeMap::new(),
         };
-        sanitize_plugin_state(&mut bad_idx);
+        sanitize_plugin_state(&mut idx_state);
         assert!(matches!(
-            bad_idx.params.get("release_mode"),
+            idx_state.params.get("release_mode"),
             Some(ParamValue::String(s)) if s == "manual"
+        ));
+        assert!(matches!(
+            idx_state.params.get("oversampling"),
+            Some(ParamValue::String(s)) if s == "4x"
+        ));
+
+        let mut bad_os_idx = PluginState {
+            version: String::new(),
+            params: BTreeMap::from([("oversampling".to_string(), ParamValue::I32(99))]),
+            fields: BTreeMap::new(),
+        };
+        sanitize_plugin_state(&mut bad_os_idx);
+        assert!(matches!(
+            bad_os_idx.params.get("oversampling"),
+            Some(ParamValue::String(s)) if s == "1x"
         ));
     }
 
@@ -10189,6 +10823,7 @@ mod tests {
             eq_mid_cut_db: -3.5,
             eq_high_shelf_db: 4.5,
             clipper_mode: ClipperMode::HardClip,
+            oversampling: Oversampling::Off,
             ceiling_db: -1.5,
             mix_pct: 65.0,
             gain_match: true,
@@ -10259,6 +10894,7 @@ mod tests {
             assert!(json_str.contains("\"eq_mid_cut_db\":{\"f32\":0.0}"));
             assert!(json_str.contains("\"eq_high_shelf_db\":{\"f32\":0.0}"));
             assert!(json_str.contains("\"release_mode\":{\"string\":\"manual\"}"));
+            assert!(json_str.contains("\"oversampling\":{\"string\":\"1x\"}"));
             assert!(json_str.contains("\"gain_match\":{\"bool\":false}"));
             assert!(json_str.contains("\"bypass\":{\"bool\":false}"));
             // Preserved legacy threshold (-16 dB) and ratio (6.0).
@@ -11397,6 +12033,7 @@ mod tests {
             eq_mid_cut_db: 0.0,
             eq_high_shelf_db: 0.0,
             clipper_mode: ClipperMode::Bypass,
+            oversampling: Oversampling::Off,
             ceiling_db: 0.0,
             mix_pct: 100.0,
             gain_match: false,
@@ -11636,6 +12273,7 @@ mod tests {
             eq_mid_cut_db: -3.0,
             eq_high_shelf_db: 2.0,
             clipper_mode: ClipperMode::SoftClip,
+            oversampling: Oversampling::Off,
             ceiling_db: -1.0,
             mix_pct: 100.0,
             gain_match: true,
@@ -11902,5 +12540,949 @@ mod tests {
     fn test_telemetry_handoff_missing_trips_debug_assert() {
         let _ = take_last_created_telemetry();
         let _ = take_created_telemetry_or_fallback("TEST");
+    }
+
+    #[test]
+    fn test_clipper_oversampling_aliasing_reduction_and_1x_compat() {
+        // Coherent DFT helper at fs = 48000 Hz, N = 960 (50 Hz/bin):
+        // f0 = 7000 Hz lands exactly on bin 140; all harmonics & folded aliases land on exact bins.
+        let measure_coherent_aliasing_db = |signal: &[f32], bin0: usize| -> f64 {
+            let n = signal.len();
+            let half = n / 2;
+            let two_pi_over_n = 2.0 * std::f64::consts::PI / (n as f64);
+            let mut fund_pow = 0.0_f64;
+            let mut alias_pow = 0.0_f64;
+            for bin in 1..half {
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                let step = two_pi_over_n * (bin as f64);
+                for (i, &sample) in signal.iter().enumerate() {
+                    let angle = step * (i as f64);
+                    let x = sample as f64;
+                    re += x * angle.cos();
+                    im -= x * angle.sin();
+                }
+                let mag_sq = re * re + im * im;
+                if bin == bin0 {
+                    fund_pow = mag_sq;
+                } else if bin % bin0 != 0 {
+                    alias_pow += mag_sq;
+                }
+            }
+            10.0 * ((alias_pow + 1.0e-30) / (fund_pow + 1.0e-30)).log10()
+        };
+
+        let sr = 48000.0_f32;
+        let n_fft = 960_usize;
+        let bin0 = 140_usize; // 7000 Hz exact
+        let f0 = 7000.0_f64;
+        let pad = 256_usize;
+        let drive_amp = 10.0_f64.powf(6.0 / 20.0); // +6 dB above 0 dBFS ceiling
+
+        let run_clipper_aliasing = |mode: ClipperMode, os: Oversampling| -> (f64, f64, f32) {
+            let mut dsp = StereoPunchDsp::new(sr);
+            let cfg = DspConfig {
+                input_db: 0.0,
+                threshold_db: 0.0,
+                ratio: 1.0,
+                auto_makeup: false,
+                makeup_db: 0.0,
+                eq_low_cut_hz: 20.0,
+                eq_mid_cut_db: 0.0,
+                eq_high_shelf_db: 0.0,
+                clipper_mode: mode,
+                oversampling: os,
+                ceiling_db: 0.0,
+                mix_pct: 100.0,
+                gain_match: false,
+                bypass: false,
+                ..DspConfig::default()
+            };
+            let mut buf_l = Vec::with_capacity(n_fft);
+            let mut buf_r = Vec::with_capacity(n_fft);
+            let mut max_abs = 0.0_f32;
+            for i in 0..(pad + n_fft) {
+                let s = (drive_amp * (2.0 * std::f64::consts::PI * f0 * (i as f64) / sr as f64).sin()) as f32;
+                let out = dsp.process_sample(s, -s, &cfg);
+                if i >= pad {
+                    buf_l.push(out.out_l);
+                    buf_r.push(out.out_r);
+                    max_abs = max_abs.max(out.out_l.abs()).max(out.out_r.abs());
+                }
+            }
+            assert_eq!(dsp.active_latency_samples(), os.latency_samples());
+            (
+                measure_coherent_aliasing_db(&buf_l, bin0),
+                measure_coherent_aliasing_db(&buf_r, bin0),
+                max_abs,
+            )
+        };
+
+        // 1. SC-001 aliasing reduction on HardClip & SoftClip (L and R channels)
+        let (hard_1x_l, hard_1x_r, hard_1x_peak) =
+            run_clipper_aliasing(ClipperMode::HardClip, Oversampling::Off);
+        let (hard_2x_l, hard_2x_r, _) =
+            run_clipper_aliasing(ClipperMode::HardClip, Oversampling::X2);
+        let (hard_4x_l, hard_4x_r, _) =
+            run_clipper_aliasing(ClipperMode::HardClip, Oversampling::X4);
+
+        let (soft_1x_l, soft_1x_r, soft_1x_peak) =
+            run_clipper_aliasing(ClipperMode::SoftClip, Oversampling::Off);
+        let (soft_2x_l, soft_2x_r, _) =
+            run_clipper_aliasing(ClipperMode::SoftClip, Oversampling::X2);
+        let (soft_4x_l, soft_4x_r, _) =
+            run_clipper_aliasing(ClipperMode::SoftClip, Oversampling::X4);
+
+        assert!(
+            hard_1x_peak <= 1.0 && soft_1x_peak <= 1.0,
+            "1x mode must preserve strict sample ceiling <= 1.0: hard={hard_1x_peak}, soft={soft_1x_peak}"
+        );
+        assert!(
+            hard_2x_l <= -35.0 && hard_2x_r <= -35.0 && (hard_1x_l - hard_2x_l) >= 10.0,
+            "HardClip 2x aliasing failed SC-001: 1x=({hard_1x_l:.2},{hard_1x_r:.2}) 2x=({hard_2x_l:.2},{hard_2x_r:.2})"
+        );
+        assert!(
+            hard_4x_l <= -45.0 && hard_4x_r <= -45.0 && (hard_1x_l - hard_4x_l) >= 20.0,
+            "HardClip 4x aliasing failed SC-001: 1x=({hard_1x_l:.2},{hard_1x_r:.2}) 4x=({hard_4x_l:.2},{hard_4x_r:.2})"
+        );
+        assert!(
+            soft_2x_l <= -42.0 && soft_2x_r <= -42.0 && (soft_1x_l - soft_2x_l) >= 15.0,
+            "SoftClip 2x aliasing failed SC-001: 1x=({soft_1x_l:.2},{soft_1x_r:.2}) 2x=({soft_2x_l:.2},{soft_2x_r:.2})"
+        );
+        assert!(
+            soft_4x_l <= -67.0 && soft_4x_r <= -67.0 && (soft_1x_l - soft_4x_l) >= 40.0,
+            "SoftClip 4x aliasing failed SC-001: 1x=({soft_1x_l:.2},{soft_1x_r:.2}) 4x=({soft_4x_l:.2},{soft_4x_r:.2})"
+        );
+
+        // 2. Inter-sample peak [CLIP] detection in 2x and 4x:
+        // fs/4 tone at phase pi/4 has 1x samples at +/- 1.15 * sqrt(0.5) = +/- 0.813 (< 1.0),
+        // while true continuous/oversampled inter-sample peaks reach +/- 1.15 (> 1.0).
+        for os in [Oversampling::X2, Oversampling::X4] {
+            let mut dsp_isp = StereoPunchDsp::new(sr);
+            let mut dsp_1x = StereoPunchDsp::new(sr);
+            let cfg_base = DspConfig {
+                ratio: 1.0,
+                auto_makeup: false,
+                clipper_mode: ClipperMode::HardClip,
+                ceiling_db: 0.0,
+                mix_pct: 100.0,
+                ..DspConfig::default()
+            };
+            let cfg_os = DspConfig {
+                oversampling: os,
+                ..cfg_base
+            };
+            let mut clipped_1x = false;
+            let mut clipped_os = false;
+            for i in 0..256 {
+                let phase = std::f64::consts::FRAC_PI_4 + (i as f64) * std::f64::consts::FRAC_PI_2;
+                let s = (1.15 * phase.sin()) as f32;
+                let out_1x = dsp_1x.process_sample(s, -s, &cfg_base);
+                let out_os = dsp_isp.process_sample(s, -s, &cfg_os);
+                clipped_1x |= out_1x.clipped;
+                clipped_os |= out_os.clipped;
+            }
+            assert!(!clipped_1x, "1x samples stay below 1.0 and must not trigger 1x clip");
+            assert!(
+                clipped_os,
+                "Oversampling {:?} must detect inter-sample clipping > ceiling",
+                os
+            );
+        }
+
+        // 3. Multi-sample-rate (44.1..192 kHz) NaN/Inf/denormal/overflow sanitization & recovery
+        for &test_sr in &[44100.0_f32, 48000.0, 96000.0, 192000.0] {
+            for os in [Oversampling::X2, Oversampling::X4] {
+                let mut dsp = StereoPunchDsp::new(test_sr);
+                let cfg = DspConfig {
+                    input_db: 12.0,
+                    makeup_db: 24.0,
+                    ratio: 1.0,
+                    auto_makeup: false,
+                    clipper_mode: ClipperMode::SoftClip,
+                    oversampling: os,
+                    ceiling_db: -3.0,
+                    mix_pct: 50.0,
+                    ..DspConfig::default()
+                };
+                for &(l, r) in &[
+                    (f32::NAN, f32::INFINITY),
+                    (f32::NEG_INFINITY, 1.0e-30),
+                    (1.0e38, -1.0e38),
+                    (0.0, 0.0),
+                ] {
+                    let out = dsp.process_sample(l, r, &cfg);
+                    assert!(out.out_l.is_finite() && out.out_l.abs() <= SAFETY_CLAMP_LIMIT);
+                    assert!(out.out_r.is_finite() && out.out_r.abs() <= SAFETY_CLAMP_LIMIT);
+                }
+                for _ in 0..256 {
+                    let out = dsp.process_sample(1.0e-30, -1.0e-30, &cfg);
+                    assert!(out.out_l.is_finite() && out.out_l.abs() <= SAFETY_CLAMP_LIMIT);
+                    assert!(out.out_r.is_finite() && out.out_r.abs() <= SAFETY_CLAMP_LIMIT);
+                }
+                for _ in 0..256 {
+                    let out = dsp.process_sample(0.0, 0.0, &cfg);
+                    assert_eq!(out.out_l, 0.0);
+                    assert_eq!(out.out_r, 0.0);
+                }
+                assert!(
+                    dsp.clipper_os.stage1_l.up_buf.iter().all(|&v| v == 0.0)
+                        && dsp.clipper_os.stage1_r.dn_even_buf.iter().all(|&v| v == 0.0)
+                        && dsp.clipper_os.stage2_l.up_buf.iter().all(|&v| v == 0.0)
+                        && dsp.clipper_os.align_prev_l == 0.0
+                        && dsp.clipper_os.align_prev_r == 0.0
+                        && dsp.dry_delay.buf_l.iter().all(|&v| v == 0.0)
+                        && dsp.dry_delay.buf_r.iter().all(|&v| v == 0.0)
+                        && dsp.pre_clip_history.buf_l.iter().all(|&v| v == 0.0)
+                        && dsp.pre_clip_history.buf_r.iter().all(|&v| v == 0.0),
+                    "sr={test_sr} os={os:?}: FIR or delay states retained non-zero residue after silence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_clipper_oversampling_alignment_bypass_and_clipper_modes() {
+        // 1. Exact integer impulse symmetry at 31 (2x) and 39 (4x) on both L and R
+        for (os, expected_lat) in [(Oversampling::X2, 31_usize), (Oversampling::X4, 39_usize)] {
+            let mut dsp = StereoPunchDsp::new(48000.0);
+            let cfg = DspConfig {
+                ratio: 1.0,
+                auto_makeup: false,
+                clipper_mode: ClipperMode::Bypass,
+                oversampling: os,
+                mix_pct: 100.0,
+                ..DspConfig::default()
+            };
+            let mut imp_l = Vec::with_capacity(128);
+            let mut imp_r = Vec::with_capacity(128);
+            for i in 0..128 {
+                let x = if i == 0 { 0.5_f32 } else { 0.0_f32 };
+                let out = dsp.process_sample(x, -x, &cfg);
+                imp_l.push(out.out_l);
+                imp_r.push(out.out_r);
+            }
+            let pk_l = imp_l
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+                .unwrap()
+                .0;
+            let pk_r = imp_r
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+                .unwrap()
+                .0;
+            assert_eq!(pk_l, expected_lat, "L impulse peak mismatch for {:?}", os);
+            assert_eq!(pk_r, expected_lat, "R impulse peak mismatch for {:?}", os);
+            for d in 1..=expected_lat {
+                assert!(
+                    (imp_l[expected_lat - d] - imp_l[expected_lat + d]).abs() < 1.0e-6,
+                    "L impulse asymmetry at offset {} for {:?}",
+                    d,
+                    os
+                );
+                assert!(
+                    (imp_r[expected_lat - d] - imp_r[expected_lat + d]).abs() < 1.0e-6,
+                    "R impulse asymmetry at offset {} for {:?}",
+                    d,
+                    os
+                );
+            }
+        }
+
+        // 2. Bit-exact delayed passthrough at Mix=0% and settled global Bypass,
+        //    plus Mix=50% linear-phase flatness (20 Hz..18 kHz @ 48/96/192 kHz, 20 Hz..16 kHz @ 44.1 kHz)
+        for &sr in &[44100.0_f32, 48000.0, 96000.0, 192000.0] {
+            let test_freqs: &[f32] = if sr < 46000.0 {
+                &[50.0, 200.0, 1000.0, 5000.0, 10000.0, 14000.0, 16000.0]
+            } else {
+                &[50.0, 200.0, 1000.0, 5000.0, 10000.0, 15000.0, 18000.0]
+            };
+
+            for os in [Oversampling::X2, Oversampling::X4] {
+                let lat = os.latency_samples() as usize;
+
+                // 2a. Mix = 0% bit-exact delayed dry path
+                let mut dsp_dry = StereoPunchDsp::new(sr);
+                let cfg_dry = DspConfig {
+                    input_db: 12.0,
+                    threshold_db: -30.0,
+                    ratio: 10.0,
+                    clipper_mode: ClipperMode::HardClip,
+                    oversampling: os,
+                    ceiling_db: -6.0,
+                    mix_pct: 0.0,
+                    ..DspConfig::default()
+                };
+                let mut history_l = Vec::with_capacity(256);
+                let mut history_r = Vec::with_capacity(256);
+                for i in 0..256 {
+                    let s = 0.6 * (2.0 * std::f32::consts::PI * 333.0 * (i as f32) / sr).sin();
+                    let dl = sanitize_sample(s);
+                    let dr = sanitize_sample(-0.75 * s);
+                    history_l.push(dl);
+                    history_r.push(dr);
+                    let out = dsp_dry.process_sample(s, -0.75 * s, &cfg_dry);
+                    if i >= lat {
+                        assert_eq!(out.out_l.to_bits(), history_l[i - lat].to_bits());
+                        assert_eq!(out.out_r.to_bits(), history_r[i - lat].to_bits());
+                    }
+                }
+
+                // 2b. Mix = 50% flatness within +-0.2 dB across passband (L and R)
+                let amp = 0.25_f32; // -12 dBFS, below -6 dBFS SoftClip knee
+                for &freq in test_freqs {
+                    let mut dsp_mix = StereoPunchDsp::new(sr);
+                    let cfg_mix = DspConfig {
+                        ratio: 1.0,
+                        auto_makeup: false,
+                        clipper_mode: ClipperMode::SoftClip,
+                        oversampling: os,
+                        ceiling_db: 0.0,
+                        mix_pct: 50.0,
+                        ..DspConfig::default()
+                    };
+                    let settle = (lat * 4).max(256);
+                    let measure = ((sr / freq).ceil() as usize * 8).max(512);
+                    let mut sum_in_sq = 0.0_f64;
+                    let mut sum_l_sq = 0.0_f64;
+                    let mut sum_r_sq = 0.0_f64;
+                    for i in 0..(settle + measure) {
+                        let s = amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin();
+                        let out = dsp_mix.process_sample(s, -s, &cfg_mix);
+                        if i >= settle {
+                            sum_in_sq += (s as f64) * (s as f64);
+                            sum_l_sq += (out.out_l as f64) * (out.out_l as f64);
+                            sum_r_sq += (out.out_r as f64) * (out.out_r as f64);
+                        }
+                    }
+                    let dev_l_db = 10.0 * (sum_l_sq / sum_in_sq).log10();
+                    let dev_r_db = 10.0 * (sum_r_sq / sum_in_sq).log10();
+                    assert!(
+                        dev_l_db.abs() <= 0.2 && dev_r_db.abs() <= 0.2,
+                        "sr={sr} os={os:?} freq={freq}Hz Mix 50% comb/ripple > 0.2 dB: L={dev_l_db:+.3} dB R={dev_r_db:+.3} dB"
+                    );
+                }
+            }
+        }
+
+        // 3. Click-free ClipperMode switches (Soft -> Hard -> Bypass -> Soft) in 2x and 4x,
+        //    constant latency, and click-free global Bypass + unbypass FIR priming + Gain Match
+        let sr = 48000.0_f32;
+        for os in [Oversampling::X2, Oversampling::X4] {
+            let lat = os.latency_samples() as usize;
+            let mut dsp = StereoPunchDsp::new(sr);
+            let mut cfg = DspConfig {
+                input_db: 0.0,
+                threshold_db: -24.0,
+                ratio: 8.0,
+                attack_ms: 15.0,
+                release_ms: 80.0,
+                auto_makeup: true,
+                clipper_mode: ClipperMode::SoftClip,
+                oversampling: os,
+                ceiling_db: -3.0,
+                mix_pct: 50.0,
+                gain_match: true,
+                bypass: false,
+                ..DspConfig::default()
+            };
+            let w = 2.0 * std::f32::consts::PI * 250.0 / sr;
+            let mut idx = 0_usize;
+
+            // Converge Gain Match in active mode
+            let mut in_sq_acc = 0.0_f64;
+            let mut out_sq_acc = 0.0_f64;
+            let mut prev_l = 0.0_f32;
+            let mut prev_r = 0.0_f32;
+            for n in 0..96000 {
+                let s = 0.5 * (w * (idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg);
+                if n >= 72000 {
+                    in_sq_acc += (s as f64) * (s as f64);
+                    out_sq_acc += (out.out_l as f64) * (out.out_l as f64);
+                }
+                prev_l = out.out_l;
+                prev_r = out.out_r;
+                idx += 1;
+            }
+            let gm_err_db = 10.0 * (out_sq_acc / in_sq_acc).log10();
+            assert!(
+                gm_err_db.abs() <= 1.0,
+                "os={os:?}: Gain Match did not converge within 1.0 dB: {gm_err_db:+.2} dB"
+            );
+
+            // Switch ClipperMode Soft -> Hard -> Bypass -> Soft: constant latency & no click step
+            let mut max_mode_step = 0.0_f32;
+            for next_mode in [
+                ClipperMode::HardClip,
+                ClipperMode::Bypass,
+                ClipperMode::SoftClip,
+            ] {
+                cfg.clipper_mode = next_mode;
+                for _ in 0..1200 {
+                    let s = 0.5 * (w * (idx as f32)).sin();
+                    let out = dsp.process_sample(s, -s, &cfg);
+                    assert_eq!(dsp.active_latency_samples(), lat as u32);
+                    max_mode_step = max_mode_step
+                        .max((out.out_l - prev_l).abs())
+                        .max((out.out_r - prev_r).abs());
+                    prev_l = out.out_l;
+                    prev_r = out.out_r;
+                    idx += 1;
+                }
+            }
+            assert!(
+                max_mode_step < 0.035,
+                "os={os:?}: ClipperMode crossfade produced click step {max_mode_step:.5}"
+            );
+
+            // Engage global Bypass: delayed bit-exact passthrough, gr_db == 0.0, Gain Match frozen,
+            // FIR reset once and prime counter armed to `lat`
+            let frozen_gm = dsp.gm_gain_db;
+            cfg.bypass = true;
+            let mut dry_ring_l = Vec::new();
+            let mut dry_ring_r = Vec::new();
+            for n in 0..2400 {
+                let s = 0.5 * (w * (idx as f32)).sin();
+                let dl = sanitize_sample(s);
+                let dr = sanitize_sample(-s);
+                dry_ring_l.push(dl);
+                dry_ring_r.push(dr);
+                let out = dsp.process_sample(s, -s, &cfg);
+                assert_eq!(out.gr_db, 0.0);
+                assert!(!out.clipped);
+                assert_eq!(out.gain_match_db.to_bits(), frozen_gm.to_bits());
+                if n >= 800 {
+                    assert!(dsp.bypass_settled);
+                    assert_eq!(dsp.bypass_unbypass_prime_remaining, lat);
+                    assert_eq!(out.out_l.to_bits(), dry_ring_l[n - lat].to_bits());
+                    assert_eq!(out.out_r.to_bits(), dry_ring_r[n - lat].to_bits());
+                }
+                prev_l = out.out_l;
+                prev_r = out.out_r;
+                idx += 1;
+            }
+
+            // Disengage global Bypass: L-sample FIR priming + 10 ms linear ramp must be click-free
+            // and keep Gain Match frozen throughout the priming window
+            cfg.bypass = false;
+            let mut max_unbypass_step = 0.0_f32;
+            for n in 0..1000 {
+                let s = 0.5 * (w * (idx as f32)).sin();
+                let out = dsp.process_sample(s, -s, &cfg);
+                if n < lat {
+                    assert_eq!(
+                        out.gain_match_db.to_bits(),
+                        frozen_gm.to_bits(),
+                        "Gain Match must stay frozen during unbypass FIR priming"
+                    );
+                }
+                max_unbypass_step = max_unbypass_step
+                    .max((out.out_l - prev_l).abs())
+                    .max((out.out_r - prev_r).abs());
+                prev_l = out.out_l;
+                prev_r = out.out_r;
+                idx += 1;
+            }
+            assert!(!dsp.bypass_settled);
+            assert_eq!(dsp.bypass_unbypass_prime_remaining, 0);
+            assert!(
+                max_unbypass_step < 0.035,
+                "os={os:?}: global unbypass with FIR priming produced click step {max_unbypass_step:.5}"
+            );
+        }
+
+        // 4. Runtime factor switches (1x -> 2x -> 4x -> 2x -> 1x) while active (Mix 100% and 50%)
+        //    must prewarm the FIR from live pre-clipper history and keep dry_delay continuous,
+        //    matching continuously running reference instances bit-for-bit from sample 0 (no 31-39 spl dropout).
+        let w_sw = 2.0 * std::f32::consts::PI * 440.0 / 48000.0;
+        for mix_pct in [100.0_f32, 50.0_f32] {
+            let mut dsp_sw = StereoPunchDsp::new(48000.0);
+            let mut ref_1x = StereoPunchDsp::new(48000.0);
+            let mut ref_2x = StereoPunchDsp::new(48000.0);
+            let mut ref_4x = StereoPunchDsp::new(48000.0);
+            let base_cfg = DspConfig {
+                input_db: 4.0,
+                threshold_db: -20.0,
+                ratio: 4.0,
+                eq_low_cut_hz: 60.0,
+                eq_mid_cut_db: -3.0,
+                eq_high_shelf_db: 2.0,
+                clipper_mode: ClipperMode::SoftClip,
+                ceiling_db: -2.0,
+                mix_pct,
+                bypass: false,
+                ..DspConfig::default()
+            };
+            let cfg_1x = DspConfig {
+                oversampling: Oversampling::Off,
+                ..base_cfg
+            };
+            let cfg_2x = DspConfig {
+                oversampling: Oversampling::X2,
+                ..base_cfg
+            };
+            let cfg_4x = DspConfig {
+                oversampling: Oversampling::X4,
+                ..base_cfg
+            };
+            let mut cfg_sw = cfg_1x;
+            let mut t = 0_usize;
+            for os in [
+                Oversampling::Off,
+                Oversampling::X2,
+                Oversampling::X4,
+                Oversampling::X2,
+                Oversampling::Off,
+            ] {
+                cfg_sw.oversampling = os;
+                for k in 0..256 {
+                    let s = 0.5 * (w_sw * (t as f32)).sin();
+                    let out = dsp_sw.process_sample(s, -s, &cfg_sw);
+                    let r1 = ref_1x.process_sample(s, -s, &cfg_1x);
+                    let r2 = ref_2x.process_sample(s, -s, &cfg_2x);
+                    let r4 = ref_4x.process_sample(s, -s, &cfg_4x);
+                    let expected = match os {
+                        Oversampling::Off => r1,
+                        Oversampling::X2 => r2,
+                        Oversampling::X4 => r4,
+                    };
+                    assert!(out.out_l.is_finite() && out.out_l.abs() <= SAFETY_CLAMP_LIMIT);
+                    assert!(out.out_r.is_finite() && out.out_r.abs() <= SAFETY_CLAMP_LIMIT);
+                    assert_eq!(dsp_sw.active_latency_samples(), os.latency_samples());
+                    assert_eq!(
+                        out.out_l.to_bits(),
+                        expected.out_l.to_bits(),
+                        "mix={mix_pct} os={os:?} k={k}: active live switch L diverged from continuous reference"
+                    );
+                    assert_eq!(
+                        out.out_r.to_bits(),
+                        expected.out_r.to_bits(),
+                        "mix={mix_pct} os={os:?} k={k}: active live switch R diverged from continuous reference"
+                    );
+                    t += 1;
+                }
+            }
+        }
+
+        // Now settle global Bypass at 1x, then switch 1x -> 2x -> 4x -> 1x while bypassed:
+        // output must match historical sanitized input bit-for-bit from sample k=0 (zero silence hole).
+        let mut dsp_byp = StereoPunchDsp::new(48000.0);
+        let mut cfg_byp = DspConfig {
+            threshold_db: -20.0,
+            ratio: 4.0,
+            clipper_mode: ClipperMode::SoftClip,
+            mix_pct: 50.0,
+            oversampling: Oversampling::Off,
+            bypass: true,
+            ..DspConfig::default()
+        };
+        let mut full_in_l = Vec::new();
+        let mut full_in_r = Vec::new();
+        for t in 0..1000_usize {
+            let s = 0.5 * (w_sw * (t as f32)).sin();
+            full_in_l.push(sanitize_sample(s));
+            full_in_r.push(sanitize_sample(-s));
+            dsp_byp.process_sample(s, -s, &cfg_byp);
+        }
+        assert!(dsp_byp.bypass_settled);
+        for os in [
+            Oversampling::X2,
+            Oversampling::X4,
+            Oversampling::Off,
+        ] {
+            cfg_byp.oversampling = os;
+            let lat = os.latency_samples() as usize;
+            for k in 0..128 {
+                let t = full_in_l.len();
+                let s = 0.5 * (w_sw * (t as f32)).sin();
+                full_in_l.push(sanitize_sample(s));
+                full_in_r.push(sanitize_sample(-s));
+                let out = dsp_byp.process_sample(s, -s, &cfg_byp);
+                assert_eq!(out.gr_db, 0.0);
+                assert!(!out.clipped);
+                assert!(dsp_byp.bypass_settled);
+                assert_eq!(dsp_byp.bypass_unbypass_prime_remaining, lat);
+                assert_eq!(
+                    out.out_l.to_bits(),
+                    full_in_l[t - lat].to_bits(),
+                    "bypass switch os={os:?} k={k}: dry delay dropout detected on L"
+                );
+                assert_eq!(
+                    out.out_r.to_bits(),
+                    full_in_r[t - lat].to_bits(),
+                    "bypass switch os={os:?} k={k}: dry delay dropout detected on R"
+                );
+            }
+        }
+
+        // 5. Switching oversampling factor during the unbypass FIR-priming window (mid-window
+        //    and on the exact final boundary sample where bypass_wet is still 0.0) must re-arm
+        //    full L_new priming instead of starting the 10 ms soft-bypass ramp on an empty FIR.
+        for (start_os, switch_os, pre_switch_samples) in [
+            (Oversampling::X2, Oversampling::X4, 10_usize),
+            (
+                Oversampling::X2,
+                Oversampling::X4,
+                Oversampling::X2.latency_samples() as usize,
+            ),
+            (Oversampling::X4, Oversampling::X2, 12_usize),
+            (Oversampling::X4, Oversampling::Off, 10_usize),
+        ] {
+            let mut dsp_p = StereoPunchDsp::new(48000.0);
+            let mut cfg_p = DspConfig {
+                input_db: 4.0,
+                threshold_db: -20.0,
+                ratio: 4.0,
+                clipper_mode: ClipperMode::SoftClip,
+                ceiling_db: -2.0,
+                mix_pct: 100.0,
+                gain_match: true,
+                oversampling: start_os,
+                bypass: false,
+                ..DspConfig::default()
+            };
+            let mut hist_l = Vec::new();
+            let mut hist_r = Vec::new();
+            // Active warm-up so Gain Match settles at a non-zero trim
+            for _ in 0..8000 {
+                let t = hist_l.len();
+                let s = 0.5 * (w_sw * (t as f32)).sin();
+                hist_l.push(sanitize_sample(s));
+                hist_r.push(sanitize_sample(-s));
+                dsp_p.process_sample(s, -s, &cfg_p);
+            }
+            // Engage global Bypass and settle
+            cfg_p.bypass = true;
+            for _ in 0..1200 {
+                let t = hist_l.len();
+                let s = 0.5 * (w_sw * (t as f32)).sin();
+                hist_l.push(sanitize_sample(s));
+                hist_r.push(sanitize_sample(-s));
+                dsp_p.process_sample(s, -s, &cfg_p);
+            }
+            assert!(dsp_p.bypass_settled);
+            let frozen_gm = dsp_p.gm_gain_db;
+            let start_lat = start_os.latency_samples() as usize;
+            assert_eq!(dsp_p.bypass_unbypass_prime_remaining, start_lat);
+
+            // Disengage bypass and advance `pre_switch_samples` within the priming window
+            cfg_p.bypass = false;
+            for k in 0..pre_switch_samples {
+                let t = hist_l.len();
+                let s = 0.5 * (w_sw * (t as f32)).sin();
+                hist_l.push(sanitize_sample(s));
+                hist_r.push(sanitize_sample(-s));
+                let out = dsp_p.process_sample(s, -s, &cfg_p);
+                assert_eq!(dsp_p.bypass_wet, 0.0);
+                assert_eq!(out.gain_match_db.to_bits(), frozen_gm.to_bits());
+                assert_eq!(out.out_l.to_bits(), hist_l[t - start_lat].to_bits());
+                assert_eq!(out.out_r.to_bits(), hist_r[t - start_lat].to_bits());
+                assert_eq!(
+                    dsp_p.bypass_unbypass_prime_remaining,
+                    start_lat - 1 - k
+                );
+            }
+            assert!(!dsp_p.bypass_settled);
+            assert_eq!(dsp_p.bypass_wet, 0.0);
+
+            // Switch oversampling mid-priming
+            cfg_p.oversampling = switch_os;
+            let new_lat = switch_os.latency_samples() as usize;
+            let mut prev_l = 0.0_f32;
+            let mut prev_r = 0.0_f32;
+            let mut max_ramp_step = 0.0_f32;
+            for k in 0..1000 {
+                let t = hist_l.len();
+                let s = 0.5 * (w_sw * (t as f32)).sin();
+                hist_l.push(sanitize_sample(s));
+                hist_r.push(sanitize_sample(-s));
+                let out = dsp_p.process_sample(s, -s, &cfg_p);
+                if k < new_lat {
+                    assert_eq!(
+                        dsp_p.bypass_unbypass_prime_remaining,
+                        new_lat - 1 - k,
+                        "start={start_os:?} switch={switch_os:?} pre={pre_switch_samples} k={k}: priming counter was not re-armed"
+                    );
+                    assert_eq!(
+                        dsp_p.bypass_wet, 0.0,
+                        "start={start_os:?} switch={switch_os:?} k={k}: bypass_wet ramped before FIR primed"
+                    );
+                    assert_eq!(out.gain_match_db.to_bits(), frozen_gm.to_bits());
+                    assert!(!out.clipped);
+                    assert_eq!(out.out_l.to_bits(), hist_l[t - new_lat].to_bits());
+                    assert_eq!(out.out_r.to_bits(), hist_r[t - new_lat].to_bits());
+                } else {
+                    if k == new_lat {
+                        assert!(
+                            dsp_p.bypass_wet > 0.0,
+                            "start={start_os:?} switch={switch_os:?}: bypass_wet did not start ramping after priming"
+                        );
+                    }
+                    // Measure ramp smoothness strictly after the one-sample latency-change index (k == 0)
+                    if k > 0 {
+                        max_ramp_step = max_ramp_step
+                            .max((out.out_l - prev_l).abs())
+                            .max((out.out_r - prev_r).abs());
+                    }
+                }
+                prev_l = out.out_l;
+                prev_r = out.out_r;
+            }
+            assert_eq!(dsp_p.bypass_wet, 1.0);
+            assert_eq!(dsp_p.bypass_unbypass_prime_remaining, 0);
+            assert!(
+                max_ramp_step < 0.035,
+                "start={start_os:?} switch={switch_os:?} pre={pre_switch_samples}: mid-priming switch ramp click step {max_ramp_step:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clipper_oversampling_vst3_and_clap_latency_reporting() {
+        use nih_plug::prelude::Vst3Plugin;
+        use nih_plug::wrapper::clap::{
+            clap_host, clap_plugin, clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION,
+        };
+        use nih_plug::wrapper::vst3::vst3_sys::base::{kResultOk, IPluginBase, IPluginFactory};
+        use nih_plug::wrapper::vst3::vst3_sys::vst::{
+            IAudioProcessor, IComponent, IEditController, ParameterInfo, ProcessModes,
+            ProcessSetup, SymbolicSampleSizes,
+        };
+        use nih_plug::wrapper::vst3::vst3_sys::{ComInterface, VstPtr, IID};
+        use vst3_test_mocks::{stream_to_bytes, to_shared_stream, MockVst3Stream};
+
+        #[repr(C)]
+        struct TestClapPluginLatency {
+            get: Option<unsafe extern "C" fn(plugin: *const clap_plugin) -> u32>,
+        }
+
+        // 1. VST3 latency reporting across init, state load, ClipperMode/Bypass toggles, and live param changes
+        unsafe {
+            let factory =
+                VstPtr::<dyn IPluginFactory>::owned(super::vst3::GetPluginFactory() as *mut *mut _)
+                    .unwrap();
+            let cid = IID {
+                data: OmorePunch::PLATFORM_VST3_CLASS_ID,
+            };
+            let mut raw = std::ptr::null_mut();
+            assert_eq!(
+                factory.create_instance(&cid, &<dyn IComponent>::IID, &mut raw),
+                kResultOk
+            );
+            let comp = VstPtr::<dyn IComponent>::owned(raw as *mut *mut _).unwrap();
+            let edit = comp.cast::<dyn IEditController>().unwrap();
+            let proc_if = comp.cast::<dyn IAudioProcessor>().unwrap();
+            assert_eq!(comp.initialize(std::ptr::null_mut()), kResultOk);
+
+            let mut os_id = None;
+            let mut clip_id = None;
+            let mut bypass_id = None;
+            for idx in 0..edit.get_parameter_count() {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                assert_eq!(edit.get_parameter_info(idx, &mut info), kResultOk);
+                let end = info.title.iter().position(|&c| c == 0).unwrap_or(128);
+                let utf16: Vec<u16> = info.title[..end].iter().map(|&c| c as u16).collect();
+                let title = String::from_utf16_lossy(&utf16);
+                match title.as_str() {
+                    "Oversampling" => os_id = Some(info.id),
+                    "Clipper Mode" => clip_id = Some(info.id),
+                    "Bypass" => bypass_id = Some(info.id),
+                    _ => {}
+                }
+            }
+            let os_id = os_id.expect("VST3 Oversampling parameter missing");
+            let clip_id = clip_id.expect("VST3 Clipper Mode parameter missing");
+            let bypass_id = bypass_id.expect("VST3 Bypass parameter missing");
+
+            let mut arr_in: u64 = 3;
+            let mut arr_out: u64 = 3;
+            assert_eq!(
+                proc_if.set_bus_arrangements(&mut arr_in, 1, &mut arr_out, 1),
+                kResultOk
+            );
+            let setup = ProcessSetup {
+                process_mode: ProcessModes::kRealtime as i32,
+                symbolic_sample_size: SymbolicSampleSizes::kSample32 as i32,
+                max_samples_per_block: 128,
+                sample_rate: 48000.0,
+            };
+            assert_eq!(proc_if.setup_processing(&setup), kResultOk);
+            assert_eq!(comp.set_active(1), kResultOk);
+            assert_eq!(proc_if.set_processing(1), kResultOk);
+
+            // Default 1x -> 0 samples latency
+            assert_eq!(proc_if.get_latency_samples(), 0);
+
+            // Capture baseline state JSON and load 2x / 4x states
+            let base_stream = MockVst3Stream::new_empty();
+            assert_eq!(comp.get_state(to_shared_stream(&base_stream)), kResultOk);
+            let base_json =
+                String::from_utf8(stream_to_bytes(&base_stream)).expect("UTF-8 VST3 state");
+            assert!(base_json.contains("\"oversampling\":{\"string\":\"1x\"}"));
+
+            let json_2x = base_json.replace(
+                "\"oversampling\":{\"string\":\"1x\"}",
+                "\"oversampling\":{\"string\":\"2x\"}",
+            );
+            let stream_2x = MockVst3Stream::from_bytes(json_2x.into_bytes());
+            assert_eq!(comp.set_state(to_shared_stream(&stream_2x)), kResultOk);
+            assert_eq!(proc_if.get_latency_samples(), OS_LATENCY_2X);
+
+            let json_4x = base_json.replace(
+                "\"oversampling\":{\"string\":\"1x\"}",
+                "\"oversampling\":{\"string\":\"4x\"}",
+            );
+            let stream_4x = MockVst3Stream::from_bytes(json_4x.into_bytes());
+            assert_eq!(comp.set_state(to_shared_stream(&stream_4x)), kResultOk);
+            assert_eq!(proc_if.get_latency_samples(), OS_LATENCY_4X);
+
+            // Toggling Clipper Mode (HardClip / Bypass) and global Bypass must keep latency constant at 39
+            let zeros = vec![0.0_f32; 128];
+            for (param_id, val) in [
+                (clip_id, 0.5),
+                (clip_id, 1.0),
+                (bypass_id, 1.0),
+                (bypass_id, 0.0),
+            ] {
+                assert_eq!(proc_if.set_processing(0), kResultOk);
+                assert_eq!(edit.set_param_normalized(param_id, val), kResultOk);
+                assert!((edit.get_param_normalized(param_id) - val).abs() < 1e-6);
+                assert_eq!(proc_if.set_processing(1), kResultOk);
+                process_vst3_stereo_block(&proc_if, &zeros, &zeros);
+                assert_eq!(proc_if.get_latency_samples(), OS_LATENCY_4X);
+            }
+
+            // Parameter switch back to 1x updates host latency to 0 on next process block
+            assert_eq!(proc_if.set_processing(0), kResultOk);
+            assert_eq!(edit.set_param_normalized(os_id, 0.0), kResultOk);
+            assert!((edit.get_param_normalized(os_id) - 0.0).abs() < 1e-6);
+            assert_eq!(proc_if.set_processing(1), kResultOk);
+            process_vst3_stereo_block(&proc_if, &zeros, &zeros);
+            assert_eq!(proc_if.get_latency_samples(), 0);
+
+            assert_eq!(proc_if.set_processing(0), kResultOk);
+            assert_eq!(comp.set_active(0), kResultOk);
+            assert_eq!(comp.terminate(), kResultOk);
+        }
+
+        // 2. CLAP latency reporting via clap.latency across init, 2x/4x state loads, and legacy state
+        #[repr(C)]
+        struct TestClapHostLatency {
+            changed: Option<unsafe extern "C" fn(host: *const clap_host)>,
+        }
+        unsafe extern "C" fn test_clap_host_latency_changed(host: *const clap_host) {
+            if !host.is_null() && !(*host).host_data.is_null() {
+                let counter = &*((*host).host_data as *const AtomicU32);
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static TEST_CLAP_HOST_LATENCY: TestClapHostLatency = TestClapHostLatency {
+            changed: Some(test_clap_host_latency_changed),
+        };
+        unsafe extern "C" fn test_clap_host_get_ext_latency(
+            _host: *const clap_host,
+            id: *const std::ffi::c_char,
+        ) -> *const std::ffi::c_void {
+            if !id.is_null() && std::ffi::CStr::from_ptr(id) == c"clap.latency" {
+                &TEST_CLAP_HOST_LATENCY as *const TestClapHostLatency as *const std::ffi::c_void
+            } else {
+                std::ptr::null()
+            }
+        }
+
+        let latency_changed_calls = AtomicU32::new(0);
+        let host_name = b"OversamplingClapHost\0";
+        let host = clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: &latency_changed_calls as *const AtomicU32 as *mut std::ffi::c_void,
+            name: host_name.as_ptr() as *const std::ffi::c_char,
+            vendor: std::ptr::null(),
+            url: std::ptr::null(),
+            version: std::ptr::null(),
+            get_extension: Some(test_clap_host_get_ext_latency),
+            request_restart: Some(test_clap_host_noop),
+            request_process: Some(test_clap_host_noop),
+            request_callback: Some(test_clap_host_noop),
+        };
+
+        unsafe {
+            assert!((super::clap::clap_entry.init.unwrap())(std::ptr::null()));
+            let factory = (super::clap::clap_entry.get_factory.unwrap())(
+                CLAP_PLUGIN_FACTORY_ID.as_ptr(),
+            ) as *const clap_plugin_factory;
+            let desc = ((*factory).get_plugin_descriptor.unwrap())(factory, 0);
+            let plugin = ((*factory).create_plugin.unwrap())(factory, &host, (*desc).id);
+            assert!(((*plugin).init.unwrap())(plugin));
+
+            let latency_ext = ((*plugin).get_extension.unwrap())(
+                plugin,
+                c"clap.latency".as_ptr(),
+            ) as *const TestClapPluginLatency;
+            let state_ext = ((*plugin).get_extension.unwrap())(
+                plugin,
+                c"clap.state".as_ptr(),
+            ) as *const super::clap::ClapPluginState;
+            assert!(!latency_ext.is_null() && !state_ext.is_null());
+
+            assert!(((*plugin).activate.unwrap())(plugin, 48000.0, 64, 512));
+            let get_latency = (*latency_ext).get.unwrap();
+            assert_eq!(get_latency(plugin), 0);
+
+            // Save current state to obtain exact JSON format
+            let mut saved = ClapWriteBuffer { bytes: Vec::new() };
+            let ostream = TestClapOStream {
+                ctx: &mut saved as *mut ClapWriteBuffer as *mut std::ffi::c_void,
+                write: Some(test_clap_ostream_write),
+            };
+            assert!(((*state_ext).save.unwrap())(
+                plugin,
+                &ostream as *const TestClapOStream as *const std::ffi::c_void
+            ));
+            let base_str = std::str::from_utf8(&saved.bytes[8..]).unwrap().to_string();
+            assert!(base_str.contains("\"oversampling\":{\"string\":\"1x\"}"));
+
+            let load_json = |json: &str| {
+                let chunk = encode_clap_state_chunk(json.as_bytes());
+                let mut cursor = ClapReadCursor {
+                    bytes: &chunk,
+                    pos: 0,
+                };
+                let istream = TestClapIStream {
+                    ctx: &mut cursor as *mut ClapReadCursor<'_> as *mut std::ffi::c_void,
+                    read: Some(test_clap_istream_read),
+                };
+                assert!(((*state_ext).load.unwrap())(
+                    plugin,
+                    &istream as *const TestClapIStream as *const std::ffi::c_void
+                ));
+            };
+
+            load_json(&base_str.replace(
+                "\"oversampling\":{\"string\":\"1x\"}",
+                "\"oversampling\":{\"string\":\"2x\"}",
+            ));
+            assert_eq!(get_latency(plugin), OS_LATENCY_2X);
+
+            load_json(&base_str.replace(
+                "\"oversampling\":{\"string\":\"1x\"}",
+                "\"oversampling\":{\"string\":\"4x\"}",
+            ));
+            assert_eq!(get_latency(plugin), OS_LATENCY_4X);
+
+            // Legacy state missing "oversampling" falls back to 1x -> 0 samples latency
+            let legacy = base_str
+                .replace("\"oversampling\":{\"string\":\"1x\"},", "")
+                .replace(",\"oversampling\":{\"string\":\"1x\"}", "");
+            assert!(!legacy.contains("\"oversampling\""));
+            load_json(&legacy);
+            assert_eq!(get_latency(plugin), 0);
+
+            ((*plugin).deactivate.unwrap())(plugin);
+            ((*plugin).destroy.unwrap())(plugin);
+        }
     }
 }
