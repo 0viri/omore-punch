@@ -3,6 +3,8 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 
 ## [Unreleased]
+
+## [0.5.0] - 2026-12-05
 ### Ajouté
 - **Suréchantillonnage FIR à phase linéaire du clipper de sortie (`010-clipper-oversampling`, D4) :**
   - Ajout du paramètre DAW rétrocompatible `oversampling` (`1x` Off par défaut, `2x`, `4x`) exposé en VST3/CLAP, sanitisé dans `sanitize_plugin_state()` (`18` paramètres au total, repli sûr vers `1x` pour les sessions et presets existants) et contrôlable en ASCII pur dans la section `2. OUTPUT CLIPPER & PARALLEL MIX` (`Oversampling:` `[1x]` `[2x]` `[4x]` et `Latency: 0/31/39 spl`, sans modifier la taille de fenêtre `900x650`).
